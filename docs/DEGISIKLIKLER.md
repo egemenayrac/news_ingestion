@@ -28,8 +28,8 @@ Bu belge, Kurumsal Kredi Riski Erken Uyarı Sistemi (EWS) projesinde yapılan mi
 * **Tek Tuş Başlatıcı (`baslat.py`):**
   * Projeyi ilk kez açan bir kullanıcının Spyder'da `F5` ile çalıştırabileceği etkileşimli başlatıcı eklendi.
   * Çalışmadan önce eksik kütüphane kontrolü (`check_dependencies`) ve veri dosyalarının (`news.parquet`, `structured_data.parquet`, `portfolio_config.py`) **kaç günlük / bayat** olduğu kontrolünü (`print_system_health`) yapar.
-* **Oracle `TEMP8` Bayat Veri Denetimi (`2_sql_to_parquet.py`):**
-  * `temp8` tablosu SQL Developer'da `sorgu.txt` ile manuel oluşturulduğu için, [`2_sql_to_parquet.py`](2_sql_to_parquet.py) içine `_check_temp8_freshness()` eklendi. Tablonun Oracle `ALL_OBJECTS.LAST_DDL_TIME` tarihini ve içindeki en güncel `part_id` dönemini kontrol eder; tablo 30 günden eskiyse *"DİKKAT: TEMP8 tablosu X gün önce oluşturulmuş, SQL Developer'da sorgu.txt çalıştırılmamış olabilir!"* uyarısı verir.
+* **Oracle `PORTFOY_TABLOSU` Bayat Veri Denetimi (`2_sql_to_parquet.py`):**
+  * `portfoy_tablosu` tablosu SQL Developer'da `portfoy_sorgusu.sql` ile manuel oluşturulduğu için, [`2_sql_to_parquet.py`](2_sql_to_parquet.py) içine `_check_portfoy_tablosu_freshness()` eklendi. Tablonun Oracle `ALL_OBJECTS.LAST_DDL_TIME` tarihini ve içindeki en güncel `part_id` dönemini kontrol eder; tablo 30 günden eskiyse *"DİKKAT: PORTFOY_TABLOSU tablosu X gün önce oluşturulmuş, SQL Developer'da portfoy_sorgusu.sql çalıştırılmamış olabilir!"* uyarısı verir.
 
 ---
 

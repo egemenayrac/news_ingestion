@@ -1,15 +1,13 @@
-"""4_resmi_ilanlar.py - Resmi İlan ve Tebligat Tarayıcısı (İlan.gov.tr Konkordato/İflas + Resmî Gazete).
+"""4_resmi_ilanlar.py - Resmi İlan ve Tebligat Tarayıcısı (İlan.gov.tr Konkordato/İflas).
 
 Ekonomi basınında haberi hiç çıkmayan orta/büyük ölçekli şirketlerin konkordato mühlet kararları,
 iflas/tasfiye tebligatları, ihaleden yasaklama ve kayyum/malvarlığı tedbir kararları kanunen ilan edilir.
-Bu betik:
-  1. İlan.gov.tr (Basın İlan Kurumu) üzerindeki son günlerin Konkordato ve İflas/Tasfiye tebligatlarını,
-  2. Resmî Gazete (resmigazete.gov.tr) Çeşitli İlanlar bölümündeki İhale Yasaklıları ve mahkeme kararlarını
-çeker, metin içindeki Vergi Kimlik Numarası (VKN - 10 hane) ve MERSİS (16 hane) numaralarını ayıklar ve
-sonuçları `news.parquet` havuzuna ("Kaynak": "İlan.gov.tr" / "Resmî Gazete") ekler.
+Bu betik İlan.gov.tr (Basın İlan Kurumu) üzerindeki son günlerin Konkordato ve İflas/Tasfiye tebligatlarını çeker,
+metin içindeki Vergi Kimlik Numarası (VKN - 10 hane) ve MERSİS (16 hane) numaralarını ayıklar ve sonuçları `news.parquet` havuzuna ("Kaynak": "İlan.gov.tr") ekler.
 
 Böylece `3_llm_dogrulama.py` çalıştırıldığında resmi ilanlar da aynı eşleştirme, alıntı doğrulama ve
 olay defteri (ews/defter.py) akışına girer.
+Resmî Gazete taraması kaldırıldı: ilanlar PDF içinde resim olduğu için hep boş dönüyordu (günde bir boşuna istek).
 """
 
 from __future__ import annotations
@@ -42,10 +40,9 @@ PARQUET_PATH = ayarlar.NEWS_PARQUET_PATH
 
 NETWORK_MODE = ayarlar.NETWORK_MODE
 PROXY_HOST = ayarlar.PROXY_HOST
-LOOKBACK_DAYS = ayarlar.LOOKBACK_DAYS
+LOOKBACK_DAYS = ayarlar.geriye_donuk_gun()   # haberlerle aynı cevap; ikinci kez sorulmaz
 
-# Resmi Gazete ve İlan.gov.tr uç noktaları
-RESMI_GAZETE_BASE = "https://www.resmigazete.gov.tr"
+# İlan.gov.tr uç noktaları
 ILAN_GOV_BASE = "https://www.ilan.gov.tr"
 ILAN_GOV_SEARCH_API = f"{ILAN_GOV_BASE}/api/api/services/app/Ad/AdsByFilter"
 ILAN_GOV_DETAIL_API = f"{ILAN_GOV_BASE}/api/api/services/app/AdDetail/GetAdDetail"
@@ -240,60 +237,7 @@ def fetch_ilan_gov_tr(session: requests.Session, existing_urls: Set[str], days: 
 
 
 # =============================================================================
-# 4. Resmî Gazete Çeşitli İlanlar ve İhale Yasaklıları
-# =============================================================================
-def fetch_resmi_gazete(session: requests.Session, existing_urls: Set[str], days: int = LOOKBACK_DAYS) -> List[dict]:
-    """Son `days` günün Resmî Gazete 'Çeşitli İlanlar' sayfasındaki ihale yasaklıları ve yargı ilanlarını tarar."""
-    results: List[dict] = []
-    today = datetime.now(timezone.utc)
-
-    for offset in range(days + 1):
-        dt = today - timedelta(days=offset)
-        tarih_iso = dt.strftime("%Y-%m-%d")
-        # Resmî Gazete günlük çeşitli ilanlar indeksi: /ilanlar/eskiilanlar/YYYY/MM/YYYYMMDD-4.htm
-        index_url = f"{RESMI_GAZETE_BASE}/ilanlar/eskiilanlar/{dt.year}/{dt.month:02d}/{dt:%Y%m%d}-4.htm"
-        if index_url in existing_urls:
-            continue
-        try:
-            res = session.get(index_url, timeout=15)
-            if res.status_code != 200:
-                continue
-            soup = BeautifulSoup(res.content, "html.parser")
-            links = [urljoin(index_url, a["href"]) for a in soup.find_all("a", href=True)
-                     if a["href"].endswith((".htm", ".html")) and not a["href"].endswith("-4.htm")]
-            for link in links:
-                if link in existing_urls:
-                    continue
-                try:
-                    sub_res = session.get(link, timeout=15)
-                    if sub_res.status_code != 200:
-                        continue
-                    sub_soup = BeautifulSoup(sub_res.content, "html.parser")
-                    text = mask_tckn(re.sub(r"\s+", " ", sub_soup.get_text(" ", strip=True)))
-                    if len(text) < 150 or not RISK_KEYWORDS_RE.search(text):
-                        continue
-                    title_el = sub_soup.find(["h1", "h2", "b", "strong"])
-                    title = title_el.get_text(strip=True)[:160] if title_el else "Resmî Gazete İlanı"
-                    id_tag = extract_identifiers(text)
-                    existing_urls.add(link)
-                    results.append({
-                        "Tarih": tarih_iso,
-                        "Kaynak": "Resmî Gazete",
-                        "Başlık": f"{title}{id_tag}",
-                        "URL": link,
-                        "Metin": text,
-                    })
-                except requests.RequestException:
-                    continue
-            time.sleep(0.5)
-        except Exception as exc:
-            logger.warning("Resmî Gazete (%s) taramasında uyarı: %s", tarih_iso, exc)
-    logger.info("Resmî Gazete: %d yeni karar/ilan bulundu.", len(results))
-    return results
-
-
-# =============================================================================
-# 5. Parquet Havuzuna Artımlı Kayıt
+# 4. Parquet Havuzuna Artımlı Kayıt
 # =============================================================================
 def run_official_gazette_pipeline(days: int = LOOKBACK_DAYS) -> pd.DataFrame:
     existing_df = pd.DataFrame()
@@ -309,7 +253,6 @@ def run_official_gazette_pipeline(days: int = LOOKBACK_DAYS) -> pd.DataFrame:
     session = create_session()
     new_items = []
     new_items.extend(fetch_ilan_gov_tr(session, existing_urls, days=days))
-    new_items.extend(fetch_resmi_gazete(session, existing_urls, days=days))
 
     if not new_items:
         logger.info("Yeni resmi ilan bulunamadı; mevcut havuz korundu (%d kayıt).", len(existing_df))

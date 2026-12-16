@@ -1,422 +1,455 @@
-"""5_backtest.py - Backtesting, Kurşun Süresi (Lead Time) ve dwh_agent Entegrasyonu.
+"""5_backtest.py - Finansal skorun backtest'i ve kalibrasyon önerisi (baslat.py -> 5).
 
-Sistemin geçmiş tarihlerde (`as_of`) vereceği erken uyarıları, bankanın DWH kayıtlarındaki gerçekleşen kötü
-sonuçlarla (TFRS 9 Stage 2/3 geçişi, Yakın İzleme / Watchlist, Yapılandırma, 90+ gün gecikme / NPL) karşılaştırır.
+Veri: SELECT * FROM <SEMA>.<BACKTEST_TABLOSU>: portfoy_tablosu'in 202512 görüntüsü + WL_FLAG ve
+NPL_FLAG (202601-202610 arasında WL ya da daha kötüsü / NPL olanlar 1). Tablo yalnızca okunur. İlk okumada sektörlerle birlikte
+data/backtest_veri.parquet'e yazılır; sonraki çalıştırmalar oradan okur (Oracle'dan yeniden okumak için dosyayı silin).
 
-Ölçülen 4 Temel Metrik:
-  1. Yakalama Oranı (Recall / Hit Rate): Gerçekte kredi olayı yaşayan şirketlerin yüzde kaçına olay tarihinden
-     önceki 180 gün içinde Stage 2 veya Stage 3 uyarısı verildi?
-  2. Kurşun Süresi (Lead Time): İlk erken uyarı sinyali, bankadaki resmi temerrüt/izleme tarihinden kaç gün
-     ÖNCE üretildi?
-  3. Yanlış Alarm Oranı (False Alarm Rate): Hiçbir kredi sorunu yaşamayan şirketlerde 100 şirket-ay başına
-     kaç kez Stage 2+ uyarısı verildi?
-  4. Bileşen Katkı Analizi: Haber sinyali tek başına, Finansal skor tek başına ve Birleşik model birlikte
-     nasıl performans gösteriyor?
+Ne yapar:
+  1. Bugünkü ews/financial.py parametreleriyle her şirketin skorunu hesaplar: Gini, skor dilimleri, Stage 2/3 yakalama oranı.
+  2. Her alt skorun her durumundaki WL oranı, WoE ve IV (bilgi değeri); hesaplanamayan ("veri yok") durum ayrıca.
+  3. Sürekli göstergelerde (DSCR, likidite, ICR, ihracat payı) ince dilimlerde WL oranı: bant sınırlarını kontrol etmek için.
+  4. Öneri: katsayılar (RISK_TABLES) durumların WL oranlarından, ağırlıklar (FINANCIAL_MAX_POINTS) WoE + lojistik regresyondan.
+     Önerinin Gini'si 5 katlı çapraz doğrulamayla ölçülür (aşırı uyum kontrolü). Alt skorlar ve 0-100 ölçeği aynı kalır.
+  5. Stage eşik tablosu ve bugünkü alarm hacmini koruyan önerilen eşikler.
+  6. Sektöre göre gerçekleşen ve modelin beklediği WL oranı (sektör ayarı gerekiyor mu?).
+Sonuç: data/backtest_finansal.xlsx. ews/financial.py DEĞİŞTİRİLMEZ; öneri Oneri_Kod sayfasındadır, onaydan sonra elle girilir.
 
-dwh_agent Entegrasyonu:
-  Eğer bilgisayarda `dwh_agent` bilgi tabanı (`kb.sqlite`) varsa, `find_candidate_outcome_tables()` fonksiyonu
-  DWH içinde TFRS 9 Stage / DPD / NPL / Yakın İzleme tutan tabloları ve geçmiş ekip SQL'lerini otomatik listeler.
+Not: Tabloda Aralık 2025'te henüz elde olmayan bilançolar (31/12/2025 gibi) varsa oranı Ozet sayfasına yazılır. Ağırlık ve
+katsayı ayarı için kullanılabilirler; ama bu durumda isabet oranları sistemin gerçek erken uyarı performansından iyimserdir.
 """
 
 from __future__ import annotations
 
-import importlib
-import json
 import logging
-import re
-import sqlite3
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Tuple
 
+import numpy as np
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT_DIR))
 
 import ayarlar  # noqa: E402
-from ews import defter as ews_defter  # noqa: E402
-from ews import eslestirme  # noqa: E402
-from ews import olay as ews_olay  # noqa: E402
-from ews import portfoy as ews_portfoy  # noqa: E402
-from ews import tablolar as ews_tablolar  # noqa: E402
-from ews.llm import Cache, LLMClient, resolve_ssl_verify  # noqa: E402
+from ews import financial as fin  # noqa: E402
 
 logger = logging.getLogger("ews_backtest")
 
-# =============================================================================
-# 1. Ayarlar
-# =============================================================================
-CACHE_PATH = ayarlar.CACHE_PATH
-OUTCOMES_PATH = ROOT_DIR / "gerceklesen_olaylar.csv"   # veya .parquet (kolonlar: counterparty_id, outcome_dt, outcome_type)
-BACKTEST_EXCEL_PATH = ROOT_DIR / "backtest_raporu.xlsx"
-LEAD_WINDOW_DAYS = 180                                 # olaydan önceki kaç gün içinde verilen alarm "erken uyarı" sayılır
-
-# dwh_agent kb.sqlite olası konumları
-DWH_AGENT_KB_CANDIDATES = [
-    ROOT_DIR.parent / "dwh_agent" / "kb" / "kb.sqlite",
-    ROOT_DIR / "kb.sqlite",
-]
-
-# Oracle'da sonuç tablosu aramak için hazır katalog sorgusu (dwh_agent yoksa doğrudan Oracle'da çalıştırılabilir)
-ORACLE_OUTCOME_DISCOVERY_SQL = """
-SELECT c.owner, c.table_name,
-       LISTAGG(c.column_name, ', ') WITHIN GROUP (ORDER BY c.column_name) AS sutunlar
-FROM all_tab_columns c
-WHERE REGEXP_LIKE(c.column_name, 'STAGE|DPD|GECIK|WATCH|IZLEME|YAPILAND|RESTRUCT|TAKIP|NPL|DEFAULT', 'i')
-  AND EXISTS (
-      SELECT 1 FROM all_tab_columns k
-      WHERE k.owner = c.owner AND k.table_name = c.table_name
-        AND REGEXP_LIKE(k.column_name, 'COUNTERPARTY|CUST|MUSTERI', 'i')
-  )
-GROUP BY c.owner, c.table_name
-ORDER BY c.owner, c.table_name
-"""
+TABLO = "<SEMA>.<BACKTEST_TABLOSU>"   # SELECT * FROM <SEMA>.<BACKTEST_TABLOSU>
+HEDEF, IKINCIL = "wl_flag", "npl_flag"
+VERI_PATH = ayarlar.DATA_DIR / "backtest_veri.parquet"
+EXCEL_PATH = ayarlar.DATA_DIR / "backtest_finansal.xlsx"
+VERI_YOK = "veri yok"
+KAT = 5                  # çapraz doğrulama katı
+ONSEL = 50               # küçük gruplarda WL oranı genel orana bu kadar şirketlik ağırlıkla çekilir (gürültü azaltma)
+AZ_SIRKET = 30           # bundan az şirketli durumlar raporda "az veri" diye işaretlenir
+MIN_IV = 0.02            # bilgi değeri (IV) bunun altındaki alt skorun katsayıları değiştirilmez, kapatılması önerilir (gürültü)
+BILANCO_GECIKME_AY = 6   # bilanço tarihi bundan yakınsa o tarihte elde değildi sayılır (yalnızca not için)
+_LIK = " / ".join(f"{b:g}".replace(".", ",") for b, _ in fin.LIQUIDITY_BANDS)
+SUREKLI = {"DSCR_Degeri": "DSCR (1,0 / 1,2 / 1,5 / 2,0)", "Likidite_Degeri": f"Likidite ({_LIK})",
+           "ICR_Degeri": "ICR (1,0 / 1,5 / 2,5 / 4,0)", "Ihracat_Payi": "İhracat payı (0,40 / 0,80)"}
 
 
 # =============================================================================
-# 2. dwh_agent Bilgi Tabanından (kb.sqlite) Sonuç Tablosu Keşfi
+# 1. Veri
 # =============================================================================
-def _card_summary(card_json: object) -> str:
-    if not card_json:
-        return ""
-    try:
-        return str(json.loads(str(card_json)).get("ozet") or "")
-    except (ValueError, TypeError, AttributeError):
-        return str(card_json)[:200]
+def veriyi_oku() -> pd.DataFrame:
+    """Backtest tablosunu (sektörlerle) okur; ilk seferde Oracle'dan, sonra data/backtest_veri.parquet'ten."""
+    if VERI_PATH.exists():
+        logger.info("Backtest verisi önbellekten okundu: %s (Oracle'dan yeniden okumak için bu dosyayı silin).", VERI_PATH)
+        return pd.read_parquet(VERI_PATH)
+    import oracledb
+    from ews.sektor import ynt_ekle, ynt_oku, sektor_ekle
+
+    sifre = ayarlar.ORACLE_PASSWORD or ayarlar.get_oracle_password(interactive=True)
+    dsn = oracledb.makedsn(ayarlar.ORACLE_HOST, ayarlar.ORACLE_PORT, service_name=ayarlar.ORACLE_SERVICE)
+    with oracledb.connect(user=ayarlar.ORACLE_USER, password=sifre, dsn=dsn) as con:
+        df = pd.read_sql(f"SELECT * FROM {TABLO}", con=con)
+        logger.info("Oracle: %s okundu (%d satır).", TABLO, len(df))
+        try:
+            lookup = pd.read_sql(f"SELECT * FROM {getattr(ayarlar, 'SEKTOR_TABLOSU', '<SEMA>.<LU_SEKTOR>')}", con=con)
+            df, mesaj = sektor_ekle(df, lookup, getattr(ayarlar, "SEKTOR_ESLEME", None))
+            logger.info("Oracle: %s", mesaj)
+        except Exception as exc:
+            logger.warning("LU sektörü eklenemedi (%s); sektör analizi eksik kalır.", exc)
+        try:
+            ynt, tablo = ynt_oku(con, df["COUNTERPARTY_ID" if "COUNTERPARTY_ID" in df else "counterparty_id"])
+            df, mesaj = ynt_ekle(df, ynt, tablo)
+            logger.info("Oracle: %s", mesaj)
+        except Exception as exc:
+            logger.warning("YNT sektörü eklenemedi (%s); sektör analizi eksik kalır.", exc)
+    df.to_parquet(VERI_PATH, index=False)
+    return df
 
 
-def find_candidate_outcome_tables(kb_path: Optional[Path] = None) -> pd.DataFrame:
-    """dwh_agent'ın kb.sqlite veritabanında Stage geçişi, Yakın İzleme, Yapılandırma ve NPL tablolarını arar."""
-    target = Path(kb_path) if kb_path else next((p for p in DWH_AGENT_KB_CANDIDATES if p.exists()), None)
-    if not target or not target.exists():
-        logger.info("dwh_agent kb.sqlite bulunamadı. Oracle'da sonuç tablosu aramak için ORACLE_OUTCOME_DISCOVERY_SQL sorgusunu kullanın.")
-        return pd.DataFrame()
-
-    try:
-        with sqlite3.connect(str(target)) as conn:
-            conn.create_function(
-                "REGEXP", 2, lambda pat, val: bool(val is not None and re.search(pat, str(val)))
-            )
-            has_cards = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='table_cards'"
-            ).fetchone() is not None
-            card_select = "COALESCE(tc.card, '') AS tablo_karti_ozeti" if has_cards else "'' AS tablo_karti_ozeti"
-            card_join = (
-                "LEFT JOIN table_cards tc ON tc.owner = o.owner AND tc.table_name = o.name AND tc.status = 'ok'"
-                if has_cards else ""
-            )
-            query = f"""
-            SELECT o.owner, o.name AS table_name, o.num_rows,
-                   {card_select},
-                   GROUP_CONCAT(c.column_name, ', ') AS ilgili_kolonlar
-            FROM objects o
-            JOIN columns c ON c.owner = o.owner AND c.table_name = o.name
-            {card_join}
-            WHERE c.column_name REGEXP '(?i)(STAGE|DPD|GECIK|WATCH|IZLEME|YAPILAND|RESTRUCT|TAKIP|NPL|DEFAULT|CLASSIFYING_NOTE)'
-            GROUP BY o.owner, o.name
-            ORDER BY COALESCE(o.num_rows, 0) DESC
-            LIMIT 50
-            """
-            df = pd.read_sql_query(query, conn)
-            if "tablo_karti_ozeti" in df.columns:
-                df["tablo_karti_ozeti"] = df["tablo_karti_ozeti"].map(_card_summary)
-            logger.info("dwh_agent kb.sqlite üzerinden %d aday sonuç tablosu bulundu.", len(df))
-            return df
-    except Exception as exc:
-        logger.warning("kb.sqlite okunurken hata: %s", exc)
-        return pd.DataFrame()
+def skorla_bugunku() -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """(şirket başına bugünkü skor tablosu + hedefler, ham veri). Hedef kolonları yoksa anlaşılır hata verir."""
+    ham = veriyi_oku()
+    ham.columns = [str(c).lower() for c in ham.columns]
+    eksik = [c for c in (HEDEF, IKINCIL) if c not in ham.columns]
+    if eksik:
+        raise KeyError(f"{TABLO} tablosunda {eksik} kolonu yok.")
+    hazir = fin.load_financial_data(VERI_PATH)
+    hazir.columns = [str(c).lower() for c in hazir.columns]
+    t = fin.score_financial_table(hazir)
+    bayrak = hazir.set_index(fin.KEY_COLUMN)
+    t["y"] = t["Şirket"].map(pd.to_numeric(bayrak[HEDEF], errors="coerce")).fillna(0).astype(int)
+    t["npl"] = t["Şirket"].map(pd.to_numeric(bayrak[IKINCIL], errors="coerce")).fillna(0).astype(int)
+    for key, name in fin.COMPONENT_NAMES.items():
+        t[f"{name}_Durumu"] = t[f"{name}_Durumu"].fillna(VERI_YOK)
+    return t, hazir
 
 
 # =============================================================================
-# 3. Belirli Bir Tarih (as_of) İçin Zaman Makinesi Koşusu
+# 2. Ölçüler
 # =============================================================================
-def run_snapshot_as_of(as_of_date: str, llm: LLMClient, cache: Cache, fin_df: pd.DataFrame,
-                       zayif_dscr: float = 1.2, workers: int = 2,
-                       prematched_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """Sistemi sanki `as_of_date` günündeymişiz gibi yalnızca o tarihe kadarki haberlerle çalıştırır."""
-    if prematched_df is not None:
-        start, end = eslestirme.news_window(eslestirme.AGGREGATION_WINDOW_DAYS, as_of=as_of_date)
-        dt_series = eslestirme.to_naive_datetime(prematched_df["Tarih"])
-        df = prematched_df[(dt_series >= start) & (dt_series <= end)].copy()
-    else:
-        df = eslestirme.run_matching(as_of=as_of_date)
-    if df.empty:
-        return pd.DataFrame()
-    df = df.reset_index(drop=True)
-    if "_Anahtar" not in df.columns:
-        df["_Anahtar"] = ews_olay.pair_keys(df)
-
-    # Önbellekte olmayan eşleşmeler varsa ve LLM ayarlıysa sor
-    todo = [r for r in df.to_dict("records") if r["_Anahtar"] not in cache]
-    errors: Dict[str, str] = {}
-    if todo and "<SUNUCU>" not in llm.url:
-        cfg = importlib.import_module("3_llm_dogrulama")
-        errors = cfg.ask_matches(todo, llm, cache)
-
-    df = ews_olay.apply_results(df, cache, errors)
-    ledgers, _ = ews_defter.build_ledgers(df, llm, cache, workers=workers, bugun=as_of_date)
-    df = ews_defter.annotate(df, ledgers)
-    companies = ews_tablolar.build_company_table(df, ledgers, bugun=as_of_date)
-
-    # Finansal tabloda gelecekten bilgi sızmasını (look-ahead bias) önle:
-    # yalnızca statement_dt <= as_of_date olanları al ve şirket başına en güncel bilançoyu seç
-    as_of_ts = pd.Timestamp(as_of_date)
-    fin_valid = fin_df
-    if not fin_df.empty and "Finansal_Tarih" in fin_df.columns:
-        f_dates = pd.to_datetime(fin_df["Finansal_Tarih"], errors="coerce")
-        mask = f_dates.isna() | (f_dates <= as_of_ts)
-        fin_valid = (fin_df.loc[mask]
-                     .assign(_fdt=f_dates.loc[mask])
-                     .sort_values("_fdt", na_position="first", kind="stable")
-                     .drop_duplicates("Şirket", keep="last")
-                     .drop(columns=["_fdt"]))
-
-    combined = ews_portfoy.build_combined_table(df, companies, fin_valid, zayif_dscr=zayif_dscr)
-    combined.insert(0, "As_Of_Tarih", as_of_date)
-    return combined
+def gini(y: pd.Series, skor: pd.Series) -> float:
+    """Gini = 2 x AUC - 1 (sıra tabanlı AUC; eşit skorlar yarım sayılır). Skoru olmayanlar dışarıda."""
+    m = skor.notna()
+    y, r = y[m].astype(int), skor[m].rank()
+    n1, n0 = int(y.sum()), int((1 - y).sum())
+    if not n1 or not n0:
+        return float("nan")
+    return 2 * (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0) - 1
 
 
-def _has_historical_financials(fin_df: Optional[pd.DataFrame]) -> bool:
-    """Finansal tabloda şirket başına birden fazla tarihsel dönem (statement_dt) var mı?"""
-    if fin_df is None or fin_df.empty or "Şirket" not in fin_df.columns or "Finansal_Tarih" not in fin_df.columns:
-        return False
-    valid = fin_df.dropna(subset=["Şirket", "Finansal_Tarih"])
-    if valid.empty:
-        return False
-    return bool((valid.groupby("Şirket")["Finansal_Tarih"].nunique() > 1).any())
+def dilim_tablosu(t: pd.DataFrame, skor_kol: str, dilim: int = 10) -> pd.DataFrame:
+    """Skoru eşit sayıda şirkete bölen dilimler (10 = en riskli): WL oranı ve yukarıdan kümülatif yakalama."""
+    s = t[t[skor_kol].notna()]
+    d = pd.qcut(s[skor_kol].rank(method="first"), dilim, labels=range(1, dilim + 1))
+    g = s.groupby(d, observed=True).agg(sirket=("y", "size"), skor_min=(skor_kol, "min"), skor_max=(skor_kol, "max"),
+                                        wl=("y", "sum"), npl=("npl", "sum"))
+    g["wl_orani"] = g["wl"] / g["sirket"]
+    g = g.sort_index(ascending=False)
+    g["kumulatif_recall"] = g["wl"].cumsum() / max(int(s["y"].sum()), 1)
+    return g.reset_index().rename(columns={g.index.name or "index": "dilim"})
 
 
-def build_limitations_table(snapshots: pd.DataFrame, fin_df: Optional[pd.DataFrame],
-                            outcomes: Optional[pd.DataFrame], news_span_days: Optional[int] = None) -> pd.DataFrame:
-    """backtest_raporu.xlsx içine eklenecek metodoloji sınırları ve yorumlama notları sayfası."""
-    has_hist_fin = _has_historical_financials(fin_df)
-    has_outcomes = outcomes is not None and not outcomes.empty
-    n_periods = int(snapshots["As_Of_Tarih"].nunique()) if not snapshots.empty and "As_Of_Tarih" in snapshots.columns else 0
-    if news_span_days is not None:
-        arsiv_notu = (f"Haber arşivi {news_span_days} günlük dönemi kapsıyor "
-                      + (f"(erken uyarı penceresi {LEAD_WINDOW_DAYS} günden kısa; ilk aylarda eksik pencere etkisi vardır)."
-                         if news_span_days < LEAD_WINDOW_DAYS else f"(erken uyarı penceresi: {LEAD_WINDOW_DAYS} gün)."))
-    else:
-        arsiv_notu = f"Test {n_periods} as_of dönemi üzerinden çalıştırıldı (erken uyarı penceresi: {LEAD_WINDOW_DAYS} gün)."
-
-    rows = [
-        {
-            "Sinir_Alani": "Hayatta Kalma Yanlılığı (Survivorship Bias)",
-            "Durum": "UYARI",
-            "Aciklama": "Portföy yalnızca bugün aktif (performing) olan en büyük 100 müşteriden oluşuyorsa geçmişte batmış/takibe düşmüş şirketler testte yer almaz; yakalama oranı (Recall) gerçek performansı temsil etmez.",
-        },
-        {
-            "Sinir_Alani": "Finansal Veri Yapısı",
-            "Durum": "TARİHSEL" if has_hist_fin else "TEK ANLIK GÖRÜNTÜ",
-            "Aciklama": ("Şirket başına birden fazla tarihsel bilanço dönemi tespit edildi." if has_hist_fin else
-                         "Finansal veriler tek bir güncel bilançodan oluşuyor (tarihsel seri ve yayın gecikmesi yok). Finansal kurşun süresi bu yüzden boş (None) bırakılmıştır; Birleşik kurşun süresi de finansal tetiklenen şirketlerde sabit bilanço etkisi taşır."),
-        },
-        {
-            "Sinir_Alani": "Haber Arşivi Kapsamı",
-            "Durum": "KISA ARŞİV" if (news_span_days is not None and news_span_days < LEAD_WINDOW_DAYS) else "BİLGİ",
-            "Aciklama": arsiv_notu,
-        },
-        {
-            "Sinir_Alani": "Raporun Kullanım Amacı",
-            "Durum": "SİNYAL DAĞILIMI" if (not has_outcomes or not has_hist_fin) else "BACKTEST",
-            "Aciklama": ("Gerçekleşen olay tablosu (outcomes) veya tarihsel portföy/bilanço serisi tamamlanana kadar bu çıktı yalnızca dönemsel sinyal dağılımı raporu olarak yorumlanmalıdır."
-                         if (not has_outcomes or not has_hist_fin) else
-                         "Gerçekleşen olay tablosu ve tarihsel finansal seriyle karşılaştırma yapılmıştır."),
-        },
-    ]
-    return pd.DataFrame(rows)
+def esik_tablosu(t: pd.DataFrame, skor_kol: str, esikler) -> pd.DataFrame:
+    s = t[t[skor_kol].notna()]
+    satirlar = []
+    for e in esikler:
+        a = s[skor_kol] >= e
+        satirlar.append({"esik": e, "alarm_sirket": int(a.sum()), "alarm_payi": a.mean(),
+                         "recall": s.loc[a, "y"].sum() / max(int(s["y"].sum()), 1),
+                         "precision": s.loc[a, "y"].mean() if a.any() else np.nan,
+                         "npl_recall": s.loc[a, "npl"].sum() / max(int(s["npl"].sum()), 1)})
+    return pd.DataFrame(satirlar)
 
 
 # =============================================================================
-# 4. Gerçekleşen Kredi Olaylarıyla Karşılaştırma ve Kurşun Süresi (Lead Time)
+# 3. Öneri: katsayılar (durumların WL oranı) ve ağırlıklar (WoE + lojistik regresyon)
 # =============================================================================
-def evaluate_backtest(snapshots: pd.DataFrame, outcomes: pd.DataFrame,
-                      lead_window_days: int = LEAD_WINDOW_DAYS,
-                      fin_df: Optional[pd.DataFrame] = None,
-                      news_span_days: Optional[int] = None) -> Dict[str, pd.DataFrame]:
-    """Aylık/dönemlik EWS çıktıları (`snapshots`) ile bankadaki gerçekleşen olayları (`outcomes`) karşılaştırır.
+def _woe(t: pd.DataFrame, kol: str) -> pd.DataFrame:
+    """Durum başına şirket, WL, WL oranı, WoE (kötü yönlü: yüksek = riskli) ve IV katkısı.
 
-    outcomes zorunlu kolonlar:
-      - counterparty_id (veya Şirket): müşteri numarası
-      - outcome_dt (veya Olay_Tarihi): bankada Stage 2/3, izleme ya da yapılandırma tarihi
-      - outcome_type (isteğe bağlı): olay türü ("Stage 2 geçişi", "Yapılandırma", "NPL" vb.)
+    woe_model, küçük grupları genel orana çeken (ONSEL) WoE'dur: modelde ve ağırlıkta kullanılır, böylece birkaç şirketlik
+    bir durum ağırlığı şişirmez. woe ve iv ham sayılardandır (raporda gösterilir).
     """
-    sinirlar = build_limitations_table(snapshots, fin_df, outcomes, news_span_days=news_span_days)
-    if snapshots.empty:
-        return {"Ozet_Metrikler": pd.DataFrame(), "Olay_Bazli_Analiz": pd.DataFrame(),
-                "Tum_Donemler": snapshots, "Sinirlar": sinirlar}
-
-    has_hist_fin = _has_historical_financials(fin_df)
-    snap = snapshots.copy()
-    snap["As_Of_DT"] = pd.to_datetime(snap["As_Of_Tarih"], errors="coerce")
-    snap["Haber_Stage"] = snap["Haber_Sinyali"].map(ews_olay.STAGE_NO).fillna(1).astype(int)
-    snap["Fin_Stage"] = snap["Finansal_Seviye"].map(ews_olay.STAGE_NO).fillna(1).astype(int)
-    snap["Birlesik_Stage"] = snap["Birlesik_Seviye"].map(ews_olay.STAGE_NO).fillna(1).astype(int)
-
-    if outcomes is None or outcomes.empty:
-        logger.warning("Gerçekleşen olay tablosu (outcomes) boş; yalnızca dönemlik sinyal dağılımı üretildi.")
-        ozet = (snap.groupby("As_Of_Tarih", as_index=False)
-                .agg(Sirket_Sayisi=("Şirket", "nunique"),
-                     Haber_Stage2_Ustu=("Haber_Stage", lambda s: int((s >= 2).sum())),
-                     Haber_Stage3=("Haber_Stage", lambda s: int((s == 3).sum())),
-                     Finansal_Stage2_Ustu=("Fin_Stage", lambda s: int((s >= 2).sum())),
-                     Birlesik_Stage2_Ustu=("Birlesik_Stage", lambda s: int((s >= 2).sum()))))
-        return {"Ozet_Metrikler": ozet, "Olay_Bazli_Analiz": pd.DataFrame(),
-                "Tum_Donemler": snap.drop(columns=["As_Of_DT"]), "Sinirlar": sinirlar}
-
-    cols = {c.lower(): c for c in outcomes.columns}
-    id_col = cols.get("counterparty_id") or cols.get("şirket") or cols.get("sirket")
-    dt_col = cols.get("outcome_dt") or cols.get("olay_tarihi") or cols.get("tarih")
-    type_col = cols.get("outcome_type") or cols.get("olay_turu")
-    if not id_col or not dt_col:
-        raise ValueError("Sonuç tablosunda 'counterparty_id' (veya 'Şirket') ve 'outcome_dt' (veya 'Olay_Tarihi') kolonları olmalı.")
-
-    out_df = outcomes.assign(
-        _id=outcomes[id_col],
-        _dt=pd.to_datetime(outcomes[dt_col], errors="coerce"),
-        _tur=outcomes[type_col] if type_col else "Kredi Bozulması",
-    ).dropna(subset=["_id", "_dt"])
-
-    event_rows = []
-    for _, ev in out_df.iterrows():
-        cid, ev_dt, ev_type = ev["_id"], ev["_dt"], ev["_tur"]
-        # Olay tarihinden önceki [ev_dt - lead_window_days, ev_dt] penceresindeki snapshot'lar
-        prior = snap[(snap["Şirket"] == cid) & (snap["As_Of_DT"] <= ev_dt)
-                     & (snap["As_Of_DT"] >= ev_dt - pd.Timedelta(days=lead_window_days))].sort_values("As_Of_DT")
-
-        haber_hits = prior[prior["Haber_Stage"] >= 2]
-        fin_hits = prior[prior["Fin_Stage"] >= 2]
-        comb_hits = prior[prior["Birlesik_Stage"] >= 2]
-
-        first_haber_dt = haber_hits["As_Of_DT"].iloc[0] if len(haber_hits) else pd.NaT
-        first_fin_dt = fin_hits["As_Of_DT"].iloc[0] if (has_hist_fin and len(fin_hits)) else pd.NaT
-        first_comb_dt = comb_hits["As_Of_DT"].iloc[0] if len(comb_hits) else pd.NaT
-
-        event_rows.append({
-            "Şirket": cid,
-            "Şirket_Adi": prior["Şirket_Adi"].iloc[-1] if len(prior) else str(cid),
-            "Gerceklesen_Olay_Tarihi": ev_dt.strftime("%Y-%m-%d"),
-            "Gerceklesen_Olay_Turu": ev_type,
-            "Haber_Yakaladi": bool(len(haber_hits)),
-            "Finansal_Yakaladi": bool(len(fin_hits)),
-            "Birlesik_Yakaladi": bool(len(comb_hits)),
-            "Ilk_Haber_Alarm_Tarihi": first_haber_dt.strftime("%Y-%m-%d") if pd.notna(first_haber_dt) else None,
-            "Haber_Kursun_Suresi_Gun": int((ev_dt - first_haber_dt).days) if pd.notna(first_haber_dt) else None,
-            "Finansal_Kursun_Suresi_Gun": int((ev_dt - first_fin_dt).days) if pd.notna(first_fin_dt) else None,
-            "Birlesik_Kursun_Suresi_Gun": int((ev_dt - first_comb_dt).days) if pd.notna(first_comb_dt) else None,
-            "Alarm_Kaniti": haber_hits["En_Agir_Olay"].iloc[0] if len(haber_hits) else None,
-        })
-
-    ev_table = pd.DataFrame(event_rows)
-    n_events = len(ev_table)
-
-    # Hiç kredi olayı yaşamayan şirket-aylarda yanlış alarm oranı (100 şirket-ay başına)
-    bad_companies = set(out_df["_id"])
-    clean_snaps = snap[~snap["Şirket"].isin(bad_companies)]
-    n_clean = max(1, len(clean_snaps))
-
-    metrics = pd.DataFrame([
-        {
-            "Model_Katmani": "Yalnızca Haber Sinyali (Olay Defteri)",
-            "Toplam_Kredi_Olayi": n_events,
-            "Yakalanan_Olay": int(ev_table["Haber_Yakaladi"].sum()) if n_events else 0,
-            "Yakalama_Orani_Yuzde": round(100 * ev_table["Haber_Yakaladi"].mean(), 1) if n_events else 0.0,
-            "Medyan_Kursun_Suresi_Gun": float(ev_table["Haber_Kursun_Suresi_Gun"].median()) if n_events and ev_table["Haber_Kursun_Suresi_Gun"].notna().any() else None,
-            "Yanlis_Alarm_100_Sirket_Ay": round(100 * (clean_snaps["Haber_Stage"] >= 2).sum() / n_clean, 1),
-            "Not": "",
-        },
-        {
-            "Model_Katmani": "Yalnızca Finansal Skor (3 Katmanlı)",
-            "Toplam_Kredi_Olayi": n_events,
-            "Yakalanan_Olay": int(ev_table["Finansal_Yakaladi"].sum()) if n_events else 0,
-            "Yakalama_Orani_Yuzde": round(100 * ev_table["Finansal_Yakaladi"].mean(), 1) if n_events else 0.0,
-            "Medyan_Kursun_Suresi_Gun": (float(ev_table["Finansal_Kursun_Suresi_Gun"].median())
-                                         if has_hist_fin and n_events and ev_table["Finansal_Kursun_Suresi_Gun"].notna().any() else None),
-            "Yanlis_Alarm_100_Sirket_Ay": round(100 * (clean_snaps["Fin_Stage"] >= 2).sum() / n_clean, 1),
-            "Not": "" if has_hist_fin else "Finansal veri tarihsel değil (tek bilanço); kurşun süresi hesaplanmadı",
-        },
-        {
-            "Model_Katmani": "Birleşik EWS (Haber + Finansal)",
-            "Toplam_Kredi_Olayi": n_events,
-            "Yakalanan_Olay": int(ev_table["Birlesik_Yakaladi"].sum()) if n_events else 0,
-            "Yakalama_Orani_Yuzde": round(100 * ev_table["Birlesik_Yakaladi"].mean(), 1) if n_events else 0.0,
-            "Medyan_Kursun_Suresi_Gun": float(ev_table["Birlesik_Kursun_Suresi_Gun"].median()) if n_events and ev_table["Birlesik_Kursun_Suresi_Gun"].notna().any() else None,
-            "Yanlis_Alarm_100_Sirket_Ay": round(100 * (clean_snaps["Birlesik_Stage"] >= 2).sum() / n_clean, 1),
-            "Not": "" if has_hist_fin else "Finansal katman tek bilanço (bkz. Sinirlar sayfası)",
-        },
-    ])
-    return {"Ozet_Metrikler": metrics, "Olay_Bazli_Analiz": ev_table,
-            "Tum_Donemler": snap.drop(columns=["As_Of_DT"]), "Sinirlar": sinirlar}
+    B, G = int(t["y"].sum()), int((1 - t["y"]).sum())
+    g = t.groupby(kol)["y"].agg(sirket="size", wl="sum")
+    g["wl_orani"] = g["wl"] / g["sirket"]
+    kotu, iyi = (g["wl"] + 0.5) / (B + 0.5), (g["sirket"] - g["wl"] + 0.5) / (G + 0.5)
+    g["woe"] = np.log(kotu / iyi)
+    g["iv"] = (kotu - iyi) * g["woe"]
+    p = B / max(B + G, 1)
+    kotu_s = g["wl"] + ONSEL * p
+    g["woe_model"] = np.log((kotu_s / max(B, 1)) / ((g["sirket"] + ONSEL - kotu_s) / max(G, 1)))
+    return g
 
 
-def _month_ends(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> pd.DatetimeIndex:
-    """pandas 2.2+ ('ME') ve eski pandas ('M') sürümleriyle uyumlu ay sonu tarih aralığı."""
-    try:
-        return pd.date_range(start_dt, end_dt, freq="ME")
-    except ValueError:
-        return pd.date_range(start_dt, end_dt, freq="M")
+def _lojistik(X: np.ndarray, y: np.ndarray, l2: float = 1.0, tur: int = 50) -> np.ndarray:
+    """L2 cezalı lojistik regresyon (Newton); [sabit, katsayılar]. sklearn gerekmez."""
+    X1 = np.column_stack([np.ones(len(X)), X])
+    w = np.zeros(X1.shape[1])
+    ceza = np.eye(X1.shape[1]) * l2
+    ceza[0, 0] = 0
+    with np.errstate(all="ignore"):   # bazı BLAS kütüphaneleri matmul'da yersiz uyarı basıyor; sonuç aşağıda kontrol edilir
+        for _ in range(tur):
+            p = 1 / (1 + np.exp(-np.clip(X1 @ w, -30, 30)))
+            H = X1.T @ (X1 * (p * (1 - p))[:, None]) + ceza
+            adim = np.linalg.solve(H, X1.T @ (p - y) + ceza @ w)
+            w -= adim
+            if np.abs(adim).max() < 1e-8:
+                break
+    if not np.all(np.isfinite(w)):
+        raise FloatingPointError("Lojistik regresyon yakınsamadı.")
+    return w
 
 
-def run_backtest(as_of_dates: Optional[List[str]] = None) -> Dict[str, pd.DataFrame]:
-    """Haber arşivindeki ayların son günleri için geriye dönük testi çalıştırır ve Excel raporu üretir."""
-    cfg = importlib.import_module("3_llm_dogrulama")
-    url = ayarlar.get_llm_url(interactive=False) if "<SUNUCU>" in cfg.LLM["url"] else cfg.LLM["url"]
-    key = cfg.LLM["key"] or ayarlar.get_llm_api_key(interactive=False)
-    llm = LLMClient(url=url, key=key, model=cfg.LLM["model"],
-                    verify=resolve_ssl_verify(cfg.LLM_VERIFY_SSL), timeout=cfg.LLM_TIMEOUT,
-                    retries=cfg.LLM_RETRIES, max_tokens=cfg.LLM_MAX_TOKENS)
-    cache = Cache(CACHE_PATH)
-    fin_df = ews_portfoy.load_financials()
-    news_span_days: Optional[int] = None
+# Sıralı (bantlı) alt skorlarda durumlar riskliden sağlama; önerilen katsayılar bu sırada artmaz (tek yönlü) tutulur.
+# Komşu bantlar arasındaki küçük farklar gürültüdür (ör. 400 şirketlik iki bantta 23 ve 30 WL); sırayı bozan öneri
+# hem savunulamaz hem de sonraki dönemde tutmaz. ICR'daki "operasyonel zarar" bu sıranın parçası değildir (ayrı durum).
+SIRALI = {
+    "dscr": ["negatif nakit akışı", "başabaş", "düşük güvenlik rezervi", "standart (sağlıklı)", "standart üstü", "çok güçlü"],
+    "liquidity": ["kritik", "zayıf", "marjinal", "yeterli", "güçlü"],
+    "icr": ["faiz ödenemiyor", "çok düşük", "düşük", "yeterli", "güçlü"],
+}
 
-    if not as_of_dates:
-        if not Path(eslestirme.PARQUET_PATH).exists():
-            logger.error("Haber dosyası bulunamadı (%s); geriye dönük test çalıştırılamadı.", eslestirme.PARQUET_PATH)
-            return {}
-        news_df = pd.read_parquet(eslestirme.PARQUET_PATH, columns=["Tarih"])
-        dates = eslestirme.to_naive_datetime(news_df["Tarih"]).dropna()
-        if dates.empty:
-            return {}
-        news_span_days = int((dates.max().normalize() - dates.min().normalize()).days) + 1
-        # Arşivdeki her ayın son günü + en son haber günü
-        month_ends = _month_ends(dates.min().normalize(), dates.max().normalize())
-        as_of_dates = sorted({d.strftime("%Y-%m-%d") for d in month_ends} | {dates.max().strftime("%Y-%m-%d")})
 
-    # Tüm dönemler için eşleştirmeyi bir kez yapıp bellekte dilimle (disk/regex tekrarını önler)
-    prematched = None
-    if as_of_dates:
-        ts_dates = [pd.Timestamp(d) for d in as_of_dates]
-        span_days = max(0, (max(ts_dates) - min(ts_dates)).days) + eslestirme.AGGREGATION_WINDOW_DAYS + 1
-        prematched = eslestirme.run_matching(as_of=max(ts_dates), window_days=span_days)
-        if not prematched.empty:
-            prematched = prematched.reset_index(drop=True)
-            prematched["_Anahtar"] = ews_olay.pair_keys(prematched)
+def _tek_yonlu(oran: pd.Series, agirlik: pd.Series, sira: list) -> pd.Series:
+    """Sıradaki durumların oranını artmayan hale getirir (komşu ihlalleri şirket sayısıyla ağırlıklı ortalamada birleştirir)."""
+    sira = [d for d in sira if d in oran.index]
+    bloklar = []   # [oran, ağırlık, durumlar]
+    for d in sira:
+        bloklar.append([float(oran[d]), float(agirlik[d]), [d]])
+        while len(bloklar) > 1 and bloklar[-2][0] < bloklar[-1][0]:
+            o2, a2, d2 = bloklar.pop()
+            o1, a1, d1 = bloklar.pop()
+            bloklar.append([(o1 * a1 + o2 * a2) / (a1 + a2), a1 + a2, d1 + d2])
+    sonuc = oran.copy()
+    for o, _, durumlar in bloklar:
+        sonuc[durumlar] = o
+    return sonuc
 
-    logger.info("Geriye dönük test %d dönem için çalıştırılıyor: %s", len(as_of_dates), ", ".join(as_of_dates))
-    snaps = []
-    for dt_str in as_of_dates:
-        comb = run_snapshot_as_of(
-            dt_str, llm, cache, fin_df, zayif_dscr=cfg.ZAYIF_DSCR, workers=cfg.LLM_WORKERS, prematched_df=prematched
-        )
-        if not comb.empty:
-            snaps.append(comb)
 
-    all_snaps = pd.concat(snaps, ignore_index=True) if snaps else pd.DataFrame()
-    outcomes = pd.read_csv(OUTCOMES_PATH) if OUTCOMES_PATH.exists() else pd.DataFrame()
-    results = evaluate_backtest(all_snaps, outcomes, fin_df=fin_df, news_span_days=news_span_days)
+def oner(t: pd.DataFrame) -> dict:
+    """Eğitim verisinden öneri: risk tabloları, puan tavanları ve WoE tabloları (+ lojistik katsayıları)."""
+    p = t["y"].mean()
+    risk, woe, aralik, katsayi = {}, {}, {}, {}
+    for key, name in fin.COMPONENT_NAMES.items():
+        kol = f"{name}_Durumu"
+        g = _woe(t, kol)
+        woe[key] = g
+        bilinen = g.drop(index=VERI_YOK, errors="ignore")
+        oran = (bilinen["wl"] + ONSEL * p) / (bilinen["sirket"] + ONSEL)   # küçük gruplar genel orana çekilir
+        if key in SIRALI:
+            oran = _tek_yonlu(oran, bilinen["sirket"] + ONSEL, SIRALI[key])
+        lo, hi = oran.min(), oran.max()
+        mevcut = fin.RISK_TABLES[key]
+        if len(oran) < 2 or hi - lo < 1e-9 or g["iv"].sum() < MIN_IV:
+            risk[key] = dict(mevcut)          # ayırt edici değil: mevcut katsayılar korunur, ağırlık 0 (aşağıda)
+            aralik[key] = 0.0
+        else:
+            risk[key] = {**mevcut, **{d: round(float((o - lo) / (hi - lo)) * 20) / 20 for d, o in oran.items()}}
+            aralik[key] = float(bilinen["woe_model"].max() - bilinen["woe_model"].min()) if len(bilinen) else 0.0
+    # Regresyona giren WoE çapraz hesaplanır (her şirketin WoE'si diğer katlardan): aynı veriden hesaplanan WoE gürültüyü de
+    # "açıklar" ve etkisiz alt skorlara da ağırlık verdirir. Puanlama (X) ise tüm veriden hesaplanan WoE ile yapılır.
+    kat = np.random.default_rng(7).permutation(len(t)) % KAT
+    Xc = np.zeros((len(t), len(fin.COMPONENT_NAMES)))
+    for j in range(KAT):
+        for i, name in enumerate(fin.COMPONENT_NAMES.values()):
+            g = _woe(t[kat != j], f"{name}_Durumu")["woe_model"]
+            Xc[kat == j, i] = t.loc[kat == j, f"{name}_Durumu"].map(g).fillna(0).to_numpy()
+    X = np.column_stack([t[f"{n}_Durumu"].map(woe[k]["woe_model"]).fillna(0).to_numpy() for k, n in fin.COMPONENT_NAMES.items()])
+    w = _lojistik(Xc, t["y"].to_numpy(float))
+    agirlik = {}
+    for i, key in enumerate(fin.COMPONENT_NAMES):
+        katsayi[key] = float(w[i + 1])
+        agirlik[key] = max(katsayi[key], 0.0) * aralik[key]   # ters yönlü (negatif katsayı) alt skor 0 ağırlık alır
+    toplam = sum(agirlik.values()) or 1.0
+    puan = {k: round(100 * v / toplam) for k, v in agirlik.items()}
+    fark = 100 - sum(puan.values())
+    if fark:
+        en_buyuk = max(puan, key=puan.get)
+        puan[en_buyuk] += fark
+    return {"risk": risk, "puan": {k: float(v) for k, v in puan.items()}, "woe": woe, "katsayi": katsayi,
+            "lojistik": w, "X": X}
 
-    cand_tables = find_candidate_outcome_tables()
-    if not cand_tables.empty:
-        results["DWH_Aday_Tablolar"] = cand_tables
 
-    if any(not tbl.empty for tbl in results.values()):
-        ews_tablolar.write_excel({k: v for k, v in results.items() if not v.empty}, BACKTEST_EXCEL_PATH)
-        logger.info("Geriye dönük test raporu yazıldı: %s", BACKTEST_EXCEL_PATH)
-    return results
+def puanla(t: pd.DataFrame, risk: Dict[str, Dict[str, float]], puan: Dict[str, float], kapali=frozenset()) -> pd.Series:
+    """financial.py ile aynı kural: alt skor puanı = tavan x risk oranı; hesaplanamayan alt skor 0; hiçbiri yoksa skor yok.
+    Kapalı (kapali içinde ya da tavanı 0) alt skor puan vermez ve paydaya girmez."""
+    acik = [k for k in fin.COMPONENT_NAMES if puan[k] > 0 and k not in kapali]
+    toplam = pd.Series(0.0, index=t.index)
+    var = pd.Series(False, index=t.index)
+    for key in acik:
+        name = fin.COMPONENT_NAMES[key]
+        p = t[f"{name}_Durumu"].map(lambda d, k=key: risk[k].get(d) if d != VERI_YOK else None).astype(float) * puan[key]
+        toplam += p.fillna(0)
+        var |= p.notna()
+    return (100 * toplam / sum(puan[k] for k in acik)).where(var)
+
+
+def capraz_dogrulama(t: pd.DataFrame) -> Tuple[float, float]:
+    """5 kat: öneri eğitim katlarında kurulur, test katında puanlanır. (bugünkü Gini ort., önerilen Gini ort.)"""
+    kat = np.random.default_rng(42).permutation(len(t)) % KAT
+    bugun, oneri = [], []
+    for i in range(KAT):
+        egitim, test = t[kat != i], t[kat == i]
+        o = oner(egitim)
+        bugun.append(gini(test["y"], test["Finansal_Skor"]))
+        oneri.append(gini(test["y"], puanla(test, o["risk"], o["puan"])))
+    return float(np.nanmean(bugun)), float(np.nanmean(oneri))
+
+
+# =============================================================================
+# 4. Rapor tabloları
+# =============================================================================
+def alt_skor_tablosu(t: pd.DataFrame, o: dict) -> pd.DataFrame:
+    satirlar = []
+    for key, name in fin.COMPONENT_NAMES.items():
+        g = o["woe"][key]
+        for durum, r in g.sort_values("wl_orani", ascending=False).iterrows():
+            satirlar.append({"alt_skor": name, "durum": durum, "sirket": int(r["sirket"]), "wl": int(r["wl"]),
+                             "wl_orani": r["wl_orani"], "woe": r["woe"],
+                             "bugunku_katsayi": fin.RISK_TABLES[key].get(durum), "onerilen_katsayi": o["risk"][key].get(durum),
+                             "not": "az veri" if r["sirket"] < AZ_SIRKET else ""})
+        satirlar.append({"alt_skor": name, "durum": "TOPLAM IV", "woe": None, "sirket": int(g["sirket"].sum()),
+                         "wl": int(g["wl"].sum()), "wl_orani": g["wl"].sum() / g["sirket"].sum(),
+                         "not": f"IV {g['iv'].sum():.3f} ({_iv_yorum(g['iv'].sum())})"})
+    return pd.DataFrame(satirlar)
+
+
+def _iv_yorum(iv: float) -> str:
+    return "zayıf" if iv < 0.02 else "düşük" if iv < 0.1 else "orta" if iv < 0.3 else "güçlü"
+
+
+def bant_tablosu(t: pd.DataFrame) -> pd.DataFrame:
+    """Sürekli göstergeler 10 dilimde: WL oranının nerede sıçradığı, bugünkü bant sınırlarıyla yan yana."""
+    satirlar = []
+    for kol, ad in SUREKLI.items():
+        s = t[[kol, "y"]].copy()
+        s[kol] = pd.to_numeric(s[kol], errors="coerce")
+        bilinen = s[s[kol].notna()]
+        if len(bilinen) >= 20:
+            d = pd.qcut(bilinen[kol], 10, duplicates="drop")
+            for aralik, g in bilinen.groupby(d, observed=True):
+                satirlar.append({"gosterge": ad, "en_dusuk": g[kol].min(), "en_yuksek": g[kol].max(), "sirket": len(g),
+                                 "wl_orani": g["y"].mean()})
+        yok = s[s[kol].isna()]
+        satirlar.append({"gosterge": ad, "en_dusuk": None, "en_yuksek": None, "sirket": len(yok),
+                         "wl_orani": yok["y"].mean() if len(yok) else None, "not": VERI_YOK})
+    return pd.DataFrame(satirlar)
+
+
+def sektor_tablosu(t: pd.DataFrame, beklenen: pd.Series) -> pd.DataFrame:
+    """Sektör başına gerçekleşen / beklenen WL oranı (beklenen: önerilen modelin olasılığı). 1'den çok sapan sektör
+    modelde sektör ayarı gerektiğine işaret eder."""
+    parcalar = []
+    for kol, tanim in (("Sektor_YNT", "YNT"), ("Sektor", "LU_SEKTOR")):
+        if kol not in t or t[kol].isna().all():
+            continue
+        g = t.assign(_b=beklenen, _s=t[kol].fillna("Sektör bilgisi yok")).groupby("_s").agg(
+            sirket=("y", "size"), wl=("y", "sum"), wl_orani=("y", "mean"), beklenen_oran=("_b", "mean"),
+            ort_skor=("Finansal_Skor", "mean"))
+        g["gerceklesen_beklenen"] = g["wl_orani"] / g["beklenen_oran"]
+        g["not"] = np.where(g["sirket"] < AZ_SIRKET, "az veri", "")
+        parcalar.append(g.sort_values("sirket", ascending=False).reset_index().rename(columns={"_s": "sektor"}).assign(tanim=tanim))
+    return pd.concat(parcalar, ignore_index=True) if parcalar else pd.DataFrame()
+
+
+def oneri_kodu(o: dict, esik2: float, esik3: float) -> List[str]:
+    kapat = [k for k, v in o["puan"].items() if v <= 0]   # ağırlık almayanlar kapatılır; tavanları yerinde kalır (açmak kolay)
+    satirlar = ["# ews/financial.py için ÖNERİ (backtest: " + TABLO + "). Onaydan sonra elle girilir.",
+                "FINANCIAL_MAX_POINTS: Dict[str, float] = {"]
+    satirlar += [f'    "{k}": {(fin.FINANCIAL_MAX_POINTS[k] if k in kapat else v):g},' + ("   # kapalı; tavan bugünkü" if k in kapat else "")
+                 for k, v in o["puan"].items()] + ["}", ""]
+    satirlar += ["KAPALI_ALT_SKORLAR: set = {" + ", ".join(f'"{k}"' for k in kapat) + "}" if kapat else "KAPALI_ALT_SKORLAR: set = set()", ""]
+    satirlar += [f"FIN_STAGE2_ESIK = {esik2:g}", f"FIN_STAGE3_ESIK = {esik3:g}", "", "RISK_TABLES: Dict[str, Dict[str, float]] = {"]
+    for key, tablo in o["risk"].items():
+        satirlar.append(f'    "{key}": {{' + ", ".join(f'"{d}": {v:g}' for d, v in tablo.items()) + "},")
+    satirlar += ["}", "# Not: financial.py'de iki trend tek TREND_RISK tablosunu paylaşır; öneri ikisi için ayrı çıktı."]
+    return satirlar
+
+
+# =============================================================================
+# 5. Çalıştırma
+# =============================================================================
+def run_backtest() -> Path:
+    t, ham = skorla_bugunku()
+    skorlu = t[t["Finansal_Skor"].notna()].copy()
+    n, wl, npl = len(skorlu), int(skorlu["y"].sum()), int(skorlu["npl"].sum())
+    logger.info("Backtest: %d şirket (%d'inin finansal skoru var), WL %d (%%%.1f), NPL %d.", len(t), n, wl, 100 * wl / max(n, 1), npl)
+
+    o = oner(skorlu)
+    skorlu["Onerilen_Skor"] = puanla(skorlu, o["risk"], o["puan"])
+    X1 = np.column_stack([np.ones(len(o["X"])), o["X"]])
+    with np.errstate(all="ignore"):
+        skorlu["Model_Olasiligi"] = 1 / (1 + np.exp(-np.clip(X1 @ o["lojistik"], -30, 30)))
+    g_bugun, g_oneri = gini(skorlu["y"], skorlu["Finansal_Skor"]), gini(skorlu["y"], skorlu["Onerilen_Skor"])
+    cv_bugun, cv_oneri = capraz_dogrulama(skorlu)
+
+    # Önerilen eşikler: bugünkü Stage 2 / Stage 3 alarm hacmi korunur (karşılaştırma aynı sayıda alarmla yapılır)
+    pay2 = (skorlu["Finansal_Skor"] >= fin.FIN_STAGE2_ESIK).mean()
+    pay3 = (skorlu["Finansal_Skor"] >= fin.FIN_STAGE3_ESIK).mean()
+    esik2 = round(float(skorlu["Onerilen_Skor"].quantile(1 - pay2)), 1) if pay2 else fin.FIN_STAGE2_ESIK
+    esik3 = round(float(skorlu["Onerilen_Skor"].quantile(1 - pay3)), 1) if pay3 else fin.FIN_STAGE3_ESIK
+    bugun_esik = esik_tablosu(skorlu, "Finansal_Skor", [fin.FIN_STAGE2_ESIK, fin.FIN_STAGE3_ESIK])
+    oneri_esik = esik_tablosu(skorlu, "Onerilen_Skor", [esik2, esik3])
+
+    tarih = pd.to_datetime(skorlu["Finansal_Tarih"], errors="coerce")
+    donem = int(pd.to_numeric(ham.get("part_id"), errors="coerce").max()) if "part_id" in ham else None
+    gec = None
+    if donem:
+        sinir = (pd.Timestamp(year=donem // 100, month=donem % 100, day=1) + pd.offsets.MonthEnd(0)
+                 - pd.DateOffset(months=BILANCO_GECIKME_AY))
+        gec = float((tarih > sinir).mean())
+    # Bilanço yılına göre WL oranı: eski bilanço risk işareti mi? (Not: tablo Kasım 2026'da kurulduğu için 2026'da WL'ye
+    # düşüp bilanço göndermeyi bırakan şirket burada "eski bilançolu" görünür; işaret bu yüzden biraz şişkin olabilir.)
+    yas = (skorlu.assign(bilanco_yili=tarih.dt.year.astype("Int64").astype(str).replace("<NA>", VERI_YOK))
+           .groupby("bilanco_yili").agg(sirket=("y", "size"), wl=("y", "sum"), wl_orani=("y", "mean"),
+                                        npl=("npl", "sum"), ort_skor=("Finansal_Skor", "mean"))
+           .sort_index(ascending=False).reset_index())
+    # Veri kapsamına göre WL oranı (tasarım §5.2 / §6-5): skor kapsam < %100'de alt sınırdır; düşük kapsamlı şirketler
+    # gerçekten daha riskliyse "temkinli varyant / önce veri tamamla" kararı için kanıt budur.
+    kapsam = pd.to_numeric(t["Finansal_Veri_Kapsami"], errors="coerce").fillna(0)
+    kap_bant = pd.cut(kapsam, [-0.01, 0.0, 0.4999, 0.7999, 0.9999, 1.0],
+                      labels=["0 (skorsuz)", "%1-49", "%50-79", "%80-99", "%100"])
+    kap = (t.assign(kapsam_bandi=kap_bant).groupby("kapsam_bandi", observed=True)
+           .agg(sirket=("y", "size"), wl=("y", "sum"), wl_orani=("y", "mean"), npl=("npl", "sum"),
+                ort_skor=("Finansal_Skor", "mean"))
+           .sort_index(ascending=False).reset_index())
+
+    ozet = [
+        ("Tablo", TABLO), ("Dönem (part_id)", donem), ("Şirket", len(t)), ("Finansal skoru olan", n),
+        ("WL ya da daha kötüsü (WL_FLAG)", f"{wl} (%{100 * wl / max(n, 1):.1f})"), ("NPL", npl),
+        ("Skorsuz şirket (hiçbir alt skor hesaplanamadı)", len(t) - n),
+        (f"Bilançosu dönem sonuna {BILANCO_GECIKME_AY} aydan yakın olan şirket payı (o tarihte büyük ihtimalle elde değildi)",
+         f"%{100 * gec:.0f}" if gec is not None else "-"),
+        ("", ""), ("Gini - bugünkü parametreler (tüm veri)", round(g_bugun, 3)),
+        ("Gini - önerilen parametreler (tüm veri, iyimser)", round(g_oneri, 3)),
+        ("Gini - bugünkü (5 kat test ortalaması)", round(cv_bugun, 3)),
+        ("Gini - önerilen (5 kat test ortalaması; asıl karşılaştırma bu)", round(cv_oneri, 3)),
+        ("", ""),
+    ]
+    def _satir(r):
+        return f"{int(r['alarm_sirket'])} / %{100 * r['recall']:.0f} / %{100 * np.nan_to_num(r['precision']):.1f}"
+    for ad, b, on in (("Stage 2", bugun_esik.iloc[0], oneri_esik.iloc[0]), ("Stage 3", bugun_esik.iloc[1], oneri_esik.iloc[1])):
+        ozet += [(f"{ad} bugünkü eşik {b['esik']:g}: alarm / recall / precision", _satir(b)),
+                 (f"{ad} önerilen eşik {on['esik']:g} (aynı alarm hacmi): alarm / recall / precision", _satir(on))]
+
+    acik = fin.acik_alt_skorlar()
+    agirlik = pd.DataFrame([{"alt_skor": name, "bugun": "açık" if key in acik else "kapalı",
+                             "bugunku_tavan": fin.FINANCIAL_MAX_POINTS[key],
+                             "oneri": "kapat" if o["puan"][key] <= 0 else "açık", "onerilen_tavan": o["puan"][key],
+                             "lojistik_katsayi": round(o["katsayi"][key], 3), "IV": round(float(o["woe"][key]["iv"].sum()), 3),
+                             "IV_yorum": _iv_yorum(float(o["woe"][key]["iv"].sum())),
+                             "not": ("katsayı ters yönlü: alt skor WL'yi açıklamıyor" if o["katsayi"][key] <= 0 else
+                                     f"bilgi değeri zayıf (IV < {MIN_IV}): kapatılması önerilir, katsayılar değiştirilmedi"
+                                     if o["woe"][key]["iv"].sum() < MIN_IV else "")}
+                            for key, name in fin.COMPONENT_NAMES.items()])
+    kacan = skorlu[skorlu["y"] == 1].nsmallest(50, "Finansal_Skor")
+    kacan = kacan.assign(Puan_Dokumu=kacan.apply(fin.describe_points, axis=1))[
+        ["Şirket", "Finansal_Unvan", "Finansal_Skor", "Onerilen_Skor", "npl", "Finansal_Tarih", "Puan_Dokumu"]]
+
+    with pd.ExcelWriter(EXCEL_PATH) as w:
+        pd.DataFrame(ozet, columns=["Ölçü", "Değer"]).to_excel(w, sheet_name="Ozet", index=False)
+        agirlik.to_excel(w, sheet_name="Agirlik_Onerisi", index=False)
+        alt_skor_tablosu(skorlu, o).to_excel(w, sheet_name="Alt_Skorlar", index=False)
+        bant_tablosu(skorlu).to_excel(w, sheet_name="Bantlar", index=False)
+        yas.to_excel(w, sheet_name="Bilanco_Yasi", index=False)
+        kap.to_excel(w, sheet_name="Veri_Kapsami", index=False)
+        dilim_tablosu(skorlu, "Finansal_Skor").to_excel(w, sheet_name="Dilimler_Bugun", index=False)
+        dilim_tablosu(skorlu, "Onerilen_Skor").to_excel(w, sheet_name="Dilimler_Oneri", index=False)
+        esikler = list(range(20, 95, 5))
+        pd.concat([esik_tablosu(skorlu, "Finansal_Skor", esikler).assign(skor="bugünkü"),
+                   esik_tablosu(skorlu, "Onerilen_Skor", esikler).assign(skor="önerilen")]).to_excel(
+            w, sheet_name="Esik_Tablosu", index=False)
+        sektor_tablosu(skorlu, skorlu["Model_Olasiligi"]).to_excel(w, sheet_name="Sektor", index=False)
+        kacan.to_excel(w, sheet_name="Kacirilan_WL", index=False)
+        pd.DataFrame({"kod": oneri_kodu(o, esik2, esik3)}).to_excel(w, sheet_name="Oneri_Kod", index=False)
+
+    for ad, deger in ozet:
+        if ad:
+            print(f"  {ad}: {deger}")
+    print("\nBilanço yılına göre WL oranı:\n" + yas.round(3).to_string(index=False))
+    print("\nVeri kapsamına göre WL oranı (skor kapsam < %100'de alt sınır):\n" + kap.round(3).to_string(index=False))
+    print(f"\nRapor: {EXCEL_PATH}")
+    return EXCEL_PATH
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
-    logging.getLogger("ews_eslestirme").setLevel(logging.WARNING)
     run_backtest()

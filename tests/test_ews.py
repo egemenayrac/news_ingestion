@@ -250,7 +250,7 @@ def test_3_llm_dogrulama_reads_key_even_when_todo_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(ayarlar, "LLM_API_KEY", "")
     monkeypatch.setattr(ayarlar, "KEY_FILE_PATH", key_file)
     monkeypatch.delenv("EWS_LLM_KEY", raising=False)
-    monkeypatch.delenv("IBTHINK_API_KEY", raising=False)
+    monkeypatch.delenv("EWS_LLM_KEY_ESKI", raising=False)
 
     assert ayarlar.get_llm_api_key(interactive=False) == "dosya-anahtari"
 

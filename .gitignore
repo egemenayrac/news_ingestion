@@ -1,19 +1,7 @@
-# Müşteri ve banka verisi: asla depoya girmez
-portfolio_config.py
-*.parquet
-*.xlsx
-*.xls
-*.jsonl
-*.csv
-dashboard*.html
-llm_cache*
-kontrol_etiketleri*
-# Şifre ya da anahtar içeren yerel kopyalar
-*_local.py
-ayarlar_local.py
-.llm_key.txt
-.env
-# Python
+data/
 __pycache__/
-*.pyc
-.venv/
+*.parquet
+*.jsonl
+*.xlsx
+.llm_key.txt
+portfolio_config.py

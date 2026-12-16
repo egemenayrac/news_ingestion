@@ -52,7 +52,7 @@ Yöneticinin genel tercihi: **kısa, sade, anlaşılır kod.** Uzun (1.000-2.000
 | Veri bankadan çıkamaz | Dashboard tek dosya HTML, dış kütüphane yok; geliştirme ev bilgisayarında (Mac) sahte/yerel veriyle, çalıştırma bankada |
 | Geliştirme ile çalıştırma ayrı makinelerde | Kod bankaya `.txt` dosyalarıyla elle (Not Defteri ile) taşınıyor (`ofise_aktar/`); banka çıktıları (Excel) geri gelmiyor, yalnızca kullanıcının aktardığı log satırları ve sayılar geliyor |
 | Banka ağı: kurumsal proxy, bazı siteler Cloudflare arkasında | Scraper'da site başına proxy kararı; KAP taraması hukuki nedenle kapalı |
-| Oracle kullanıcısı kişisel şema (`<SEMA>`), portföy kişisel bir çalışma tablosundan (`temp7`/`temp8`) geliyor | Kaynak tablonun bakımı yöneticide; tanımlar (ör. DSCR) doğrulanmadı |
+| Oracle kullanıcısı kişisel şema (`<SEMA>`), portföy kişisel bir çalışma tablosundan (`portfoy_ara_tablosu`/`portfoy_tablosu`) geliyor | Kaynak tablonun bakımı yöneticide; tanımlar (ör. DSCR) doğrulanmadı |
 
 ---
 
@@ -63,8 +63,8 @@ Yöneticinin genel tercihi: **kısa, sade, anlaşılır kod.** Uzun (1.000-2.000
 (1) 1_scaper.py ── 5 ekonomi sitesi (sitemap/RSS), son 10 gün, yalnızca yeni URL'ler ──► news.parquet (kümülatif)
 
 (2) 2_sql_to_parquet.py ── Oracle:
-        <SEMA>.temp8 (bakiyeye göre ilk 100 şirket + finansallar)  ──► structured_data.parquet
-        <SEMA>.company_partners (payı %50'den büyük ortaklar)       ┐
+        <SEMA>.portfoy_tablosu (bakiyeye göre ilk 100 şirket + finansallar)  ──► structured_data.parquet
+        <SEMA>.ortaklik_tablosu (payı %50'den büyük ortaklar)       ┐
         unvandan otomatik alias + ALIAS_RULES + TEK_KELIME_YASAK    ┴► portfolio_config.py
 
 (3) 4_llm_dogrulama.py  (tek çalıştırılan betik)
@@ -120,8 +120,8 @@ Yöneticinin eski regex skoru (`3_scoring.py`), bankaya taşıma kopyaları ve y
   durup durmadığı) **doğrulanmadı** (bkz. §9).
 
 ### 3.2 Portföy, finansallar ve aranacak adlar (`2_sql_to_parquet.py`)
-**Portföy:** `<SEMA>.temp8`'den toplam bakiyeye göre ilk 100 karşı taraf (`FETCH FIRST 100`, bilinçli karar).
-`temp8` yöneticinin `sorgu.txt`'siyle üretilir: banka bakiyeleri (TL ve döviz), bankadaki döviz mevduatı, Merkez Bankası
+**Portföy:** `<SEMA>.portfoy_tablosu`'den toplam bakiyeye göre ilk 100 karşı taraf (`FETCH FIRST 100`, bilinçli karar).
+`portfoy_tablosu` yöneticinin `portfoy_sorgusu.sql`'siyle üretilir: banka bakiyeleri (TL ve döviz), bankadaki döviz mevduatı, Merkez Bankası
 risk (memzuç) toplamları, son ve bir önceki yıllık finansal tablo (IFRS varsa IFRS, yoksa VUK), TL'ye çevrim ve
 trend etiketleri.
 
@@ -131,7 +131,7 @@ trend etiketleri.
 2. **Unvanın ilk kelimesi** otomatik eklenir ("ABC", "ÖRNEK"), `TEK_KELIME_YASAK`'taki 19 sıradan
    kelime/yer adı hariç (TÜRKİYE, TÜRK, AVRUPA, PETROL, YAPI, İSTANBUL…). Gerekçe: §5, karar K-13.
 3. `ALIAS_RULES`: unvandan çıkmayan, basının kullandığı 9 ad (kısa marka adları, bir borsa kodu). Depodaki liste örnektir.
-4. **Hakim ortaklar:** `<SEMA>.company_partners`'tan payı %50'den büyük ortak. Pay oranının 0-1 mi yüzde mi
+4. **Hakim ortaklar:** `<SEMA>.ortaklik_tablosu`'tan payı %50'den büyük ortak. Pay oranının 0-1 mi yüzde mi
    tutulduğu kodla tespit edilir. Tüzel kişi (unvanında hukuki ek ya da HOLDİNG, GRUP… varsa) şirketlerle aynı
    kuralla, gerçek kişi yalnızca tam adıyla aranır. Config'te şirketin `partners` alanına yazılır.
 - Birden fazla şirketin ortak adı ("ABC GRUP") hepsine verilir; hangisi olduğuna LLM karar verir.
@@ -344,7 +344,7 @@ döndürmüyor. Bülten ön filtresi ve tema üyeliği doğrulaması için düş
   kolonlarının ve 1 mn tamponun para birimi aynı mı? Değilse kur kuralının 1. maddesi bozuk çalışır.
 - `interestexpense_try`: SQL `greatest(x, 0)` alıyor; gider negatif tutuluyorsa ICR hiç hesaplanmaz.
 - Trend nominal TL karşılaştırıyor: yüksek enflasyonda ve döviz bazlı tablolarda "büyüme" abartılı.
-- `temp8`'de `ccy_code`/`prev_ccy_code` yok; trendin para birimi kontrolü bu yüzden çalışmıyor (kod sütun gelirse
+- `portfoy_tablosu`'de `ccy_code`/`prev_ccy_code` yok; trendin para birimi kontrolü bu yüzden çalışmıyor (kod sütun gelirse
   kendiliğinden yapar).
 
 ### 8.4 Değerlendirilip ertelenen fikirler (`SONRAKI_ADIMLAR.md`)
@@ -372,10 +372,10 @@ kırmızı bayrakları.
 6. **Kod içi eski yorumlar:** `ews_olay.py`'deki `STAGE2_ESIK` yorumu ("haber ve finansal skor için aynı") ve
    `ews_defter.py`'deki "Bantlar finansal skorla aynı eşiklerden gelir" yorumu 11 Kasım'dan beri yanlış.
 7. **Değerlendirme yok.** LLM isabeti yalnızca Kontrol notlarıyla ölçülebiliyor ve notlar henüz birikmedi.
-8. **Portföy tablosunu (temp8) üreten SQL'in bulguları (19 Kas).** SQL bu depoda yok, bankadadır.
+8. **Portföy tablosunu (portfoy_tablosu) üreten SQL'in bulguları (19 Kas).** SQL bu depoda yok, bankadadır.
    - **Bilançosu olmayan müşteriler portföyden düşüyor.** Müşteri listesine bilançolar LEFT JOIN ile bağlanıyor,
      ama ardından gelen `WHERE equity IS NOT NULL ... AND total_debt >= 0` join'i fiilen INNER JOIN yapıyor.
-     Bilançosu olmayan ya da bu alanları boş gelen müşteri temp8'e girmiyor, bu yüzden haberleri de taranmıyor.
+     Bilançosu olmayan ya da bu alanları boş gelen müşteri portfoy_tablosu'e girmiyor, bu yüzden haberleri de taranmıyor.
      **Yönetici kararı: kabul edildi**, bilançosu olmayan müşteri önemli değil.
    - **`statement_dt` tipi doğrulanmadı.** Sütun `DD/MM/YYYY` metniyse `>= '31/12/2019'` metin karşılaştırması
      olur ve yalnızca 31/12 bilançolarını bırakır. Mali yılı aralık dışında kapanan şirketler bilançoları olduğu

@@ -1,61 +1,31 @@
-# Kurumsal Kredi Riski Erken Uyarı Sistemi (EWS)
+# Kurumsal Kredi Riski Erken Uyarı Sistemi (EWS) — v3
 
-Bir bankanın kurumsal kredi portföyü için erken uyarı sistemi. Ekonomi basınındaki haberleri ve resmi ilanları
-(İlan.gov.tr konkordato/iflas tebligatları, Resmî Gazete ihale yasaklıları) portföy şirketleriyle (ve hakim
-ortaklarıyla) eşleştirir, her eşleşmeyi bankanın iç LLM'ine okutup **kanıtlı olaylar** (konkordato, haciz,
-soruşturma, zarar…) çıkarır, olayları şirket başına bir defterde açık/kapanmış olarak izler ve bunu DWH'taki
-finansallardan hesaplanan üç katmanlı finansal skorla birleştirir. Çıktı bir Excel dosyası ve tek dosyalık bir
-HTML paneldir.
+Kurumsal kredi portföyü için erken uyarı sistemi. Ekonomi basınındaki haberleri portföy şirketleriyle (ve hakim
+ortaklarıyla) eşleştirir, her eşleşmeyi kurum içi bir LLM'e okutup kanıtlı olaylar (konkordato, haciz, soruşturma,
+zarar…) çıkarır, olayları şirket başına bir defterde açık/kapanmış olarak izler ve bunu DWH'tan hesaplanan kural
+bazlı bir finansal skorla birleştirir. Çıktı bir Excel dosyası ve tek dosyalık bir HTML paneldir.
 
-LLM seviye ya da puan vermez: kapalı bir listeden olay tipi seçer ve haberden birebir alıntı yapar; alıntıyı ve seviyeyi
-kod denetler.
+## Başlatma
+`python baslat.py` (ya da Spyder'da F5) menüyü açar:
 
-## Proje Yapısı
+| Seçenek | Dosya | İş |
+|---|---|---|
+| 1 | 1_scraper → 4_resmi_ilanlar → 3_llm_dogrulama | günlük tam akış |
+| 2 | 3_llm_dogrulama.py | mevcut haber havuzuyla eşleştirme → LLM → olay defteri → finansal skor → Excel + dashboard |
+| 3 | 1_scraper.py | haber havuzunu güncelle (geriye dönük doldurmada bitiş tarihi sorulur) |
+| 4 | 2_sql_to_parquet.py | DWH'tan portföy, finansallar, hakim ortaklar, sektör |
+| 5 | 5_backtest.py | finansal skorun geriye dönük testi ve ağırlık önerisi (WoE/IV, lojistik regresyon, çapraz doğrulama) |
+| 6 | 6_sirket_inceleme.py | tek şirket detaylı analiz (EWS + ilan.gov.tr + KAP + Google News; kaynaklı not) |
+| 7 | 7_panel.py | dashboard'u yerel sunucudan açar |
+| 8 | 8_haber_backtest.py | haber sinyalinin geriye dönük testi: canlı zincir sabit bir tarihte, bütün backtest şirketleri için |
 
-```text
-news_ingestion/
-├── baslat.py                # Tek tuş ("idiot-proof") başlatıcı: paket/veri sağlığı kontrolü + etkileşimli menü (Spyder F5)
-├── ayarlar.py               # Merkezi ayarlar (LLM, Oracle, Proxy, dosya yolları ve akıllı şifre/anahtar yardımcıları)
-├── 1_scraper.py             # Ekonomi basınından haber toplama -> news.parquet (kümülatif)
-├── 2_sql_to_parquet.py      # Oracle DWH: portföy, finansallar, hakim ortaklar -> structured_data.parquet, portfolio_config.py
-├── 3_llm_dogrulama.py       # Ana EWS orkestratörü: eşleştirme -> LLM -> olay defteri -> finansal skor -> Excel + dashboard.html
-├── 4_resmi_ilanlar.py       # İlan.gov.tr (Konkordato/İflas) ve Resmî Gazete (İhale Yasaklıları) tarayıcısı -> news.parquet
-├── 5_backtest.py            # Backtesting, kurşun süresi (lead time) ve dwh_agent (kb.sqlite) entegrasyonu
-├── ews/                     # Çekirdek kütüphane paketi (doğrudan çalıştırılmaz, import edilir)
-│   ├── __init__.py
-│   ├── text.py              # Türkçe karakter normalizasyonu ve offset koruma
-│   ├── eslestirme.py        # Trie regex ile şirket/ortak/ticker eşleştirme ve çoklu kesit (snippet) çıkarma
-│   ├── llm.py               # OpenAI uyumlu LLM istemcisi, /v1/moderations anlamsal benzerlik ve JSONL önbellek
-│   ├── olay.py              # Olay sözlüğü, alaka/olay prompt'ları, alıntı kontrolü
-│   ├── defter.py            # Şirket bazlı durumsal olay defteri (yeni / mevcut / kapat) ve haber skoru
-│   ├── financial.py         # Üç katmanlı finansal skorlama modeli (Seviye, Dayanıklılık, Trend)
-│   ├── portfoy.py           # Birlesik tablo (2B Risk Matrisi dahil) ve açık uçlu dinamik Temalar keşfi
-│   ├── tablolar.py          # Excel sayfaları, analist kontrol örneklem hasadı ve alias önerileri
-│   └── dashboard.py         # Sıfır bağımlılıklı tek dosya HTML erken uyarı paneli
-└── docs/                    # Tasarım, kural ve yol haritası belgeleri
-    ├── DEGISIKLIKLER.md     # v2 mimari yeniden yapılandırma, hata düzeltmeleri ve yeni özellik kayıtları
-    ├── PROJE_ACIKLAMASI.md
-    ├── SKORLAMA_KURALLARI.md
-    ├── 4_llm_dogrulama_ACIKLAMA.md
-    └── SONRAKI_ADIMLAR.md
-```
+Modüller `ews/` altında: `eslestirme` (alias ile haber–şirket eşleştirme), `llm` (istemci + önbellek), `olay`
+(olay sözlüğü, LLM soruları, alıntı kontrolü), `defter` (olay defteri ve haber skoru), `financial` (finansal skor),
+`portfoy` (birleşik görünüm), `sektor`, `tablolar`, `dashboard`, `inceleme`, `kap_kaynak`, `text`.
 
-## Belgeler
-| Belge | İçerik |
-|---|---|
-| [docs/DEGISIKLIKLER.md](docs/DEGISIKLIKLER.md) | **Yeni (v2):** Paket mimarisi, `ayarlar.py`, `baslat.py`, `build_themes` tamiri, resmi ilanlar ve backtest notları |
-| [docs/PROJE_ACIKLAMASI.md](docs/PROJE_ACIKLAMASI.md) | Motivasyon, mimari, gelişim kronolojisi, kararlar ve gerekçeleri, ölçümler, açık sorunlar |
-| [docs/SKORLAMA_KURALLARI.md](docs/SKORLAMA_KURALLARI.md) | Seviye ve skor kurallarının kısa, kesin hali |
-| [docs/4_llm_dogrulama_ACIKLAMA.md](docs/4_llm_dogrulama_ACIKLAMA.md) | LLM katmanının ayrıntısı, Excel kolon sözlüğü, karar kaydı |
-| [docs/SONRAKI_ADIMLAR.md](docs/SONRAKI_ADIMLAR.md) | Yol haritası |
-
-## Nasıl Çalıştırılır? (Hızlı Başlangıç)
-1. Sunucu adreslerinizi [`ayarlar.py`](ayarlar.py) içine (veya Git'e girmeyen kişisel `ayarlar_local.py` dosyanıza) yazın. Şifre ve API anahtarını dosyaya yazmanıza gerek yoktur; ilk çalıştırmada sorulur.
-2. Spyder'da (F5) veya terminalde doğrudan **`baslat.py`** dosyasını çalıştırın:
-   ```bash
-   python baslat.py
-   ```
-   `baslat.py` eksik kütüphaneleri ve veri dosyalarının güncelliğini kontrol edip etkileşimli menüyü açar.
-
-## Gereksinimler
-Python 3.11+; `pandas`, `pyarrow`, `openpyxl`, `requests`, `urllib3`, `beautifulsoup4`, `oracledb`.
+## Bu depo hakkında
+Paylaşılabilir kopyadır. Kurum altyapısına ait adlar yer tutucudur (`<ORACLE_HOST>`, `<KULLANICI>`, `<SEMA>`,
+`<PROXY_HOST>`, `<BACKTEST_TABLOSU>`, `<SEKTOR_TABLOSU>` …); iç tablo ve kolon adları genelleştirilmiştir; müşteri
+listesi, veri, önbellek ve çıktı dosyaları yoktur; `ALIAS_RULES` örnek satırlardır. Şifre ve API anahtarı kodda
+tutulmaz: çalışırken sorulur ya da `EWS_ORACLE_PASS`, `EWS_LLM_KEY`, `EWS_PROXY_USER`, `EWS_PROXY_PASS` ortam
+değişkenlerinden okunur.

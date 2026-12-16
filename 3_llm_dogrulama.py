@@ -98,6 +98,37 @@ def ask_matches(todo: List[dict], llm: LLMClient, cache: Cache) -> Dict[str, str
     return errors
 
 
+def ask_subjects(df: pd.DataFrame, llm: LLMClient, cache: Cache) -> int:
+    """CRITICAL olaylara özne sorusu (şirketin kendi olayı mı, karşı taraf mı?). Yalnızca henüz sorulmamış olanlar;
+    eski önbellek kayıtları da bir kez sorulur. Cevap önbellekteki kayda eklenir. Sorulan sayısını döndürür."""
+    todo = [r for r in df.to_dict("records") if ews_olay.ozne_gerekli(r, cache.get(r["_Anahtar"]))]
+    if not todo:
+        return 0
+    logger.info("%s kritik olaya özne sorusu soruluyor (şirket olayın kendisi mi, karşı taraf mı?).", len(todo))
+    disi = hata = 0
+    with ThreadPoolExecutor(max_workers=LLM_WORKERS) as pool:
+        futures = {pool.submit(ews_olay.ask_ozne, llm, r, cache.get(r["_Anahtar"])): r for r in todo}
+        for future in as_completed(futures):
+            r = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:
+                result = {"hata": f"{type(exc).__name__}: {exc}"}
+            if "hata" in result:
+                hata += 1
+                continue
+            cache.put(r["_Anahtar"], result)
+            disi += result["ozne"] in ews_olay.OZNE_DISI
+            logger.info("  [%s] %s | %s | olayın sahibi: %s | %s",
+                        "ŞİRKETE YAZILMADI" if result["ozne"] in ews_olay.OZNE_DISI else "şirkete yazıldı",
+                        r["Şirket_Adi"], str(r.get("Başlık") or "")[:80], result.get("olay_sahibi") or "-",
+                        result.get("ozne_gerekce", ""))
+    if hata:
+        logger.warning("%s özne sorusu hata verdi; o olaylar bu koşuda şirkete yazıldı, sonraki koşuda tekrar sorulur.", hata)
+    logger.info("Özne sorusu: %s soruldu, %s tanesinde şirket olayın tarafı değil.", len(todo) - hata, disi)
+    return len(todo)
+
+
 def run(limit: int = LIMIT) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Eşleştirir, yeni eşleşmeleri LLM'e sorar, defteri kurar, Excel'i yazar; (kayıtlar, şirketler) döndürür."""
     started = time.time()
@@ -110,12 +141,13 @@ def run(limit: int = LIMIT) -> Tuple[pd.DataFrame, pd.DataFrame]:
     cache = Cache(CACHE_PATH)
     todo = [r for r in df.to_dict("records") if r["_Anahtar"] not in cache]
     todo = todo[:limit] if limit else todo
+    ozne_bekleyen = any(ews_olay.ozne_gerekli(r, cache.get(r["_Anahtar"])) for r in df.to_dict("records"))
 
     url = LLM["url"]
     key = LLM["key"]
     if "<SUNUCU>" in url:
-        url = ayarlar.get_llm_url(interactive=bool(todo))
-    key = key or ayarlar.get_llm_api_key(interactive=bool(todo))
+        url = ayarlar.get_llm_url(interactive=bool(todo) or ozne_bekleyen)
+    key = key or ayarlar.get_llm_api_key(interactive=bool(todo) or ozne_bekleyen)
     if todo and "<SUNUCU>" in url:
         raise SystemExit("ayarlar.py: LLM_URL ayarını doldurun.")
 
@@ -123,7 +155,9 @@ def run(limit: int = LIMIT) -> Tuple[pd.DataFrame, pd.DataFrame]:
                     timeout=LLM_TIMEOUT, retries=LLM_RETRIES, max_tokens=LLM_MAX_TOKENS)
     logger.info("%s eşleşme, %s tanesi LLM'e sorulacak.", len(df), len(todo))
     errors = ask_matches(todo, llm, cache)
-    df = ews_olay.apply_results(df, cache, errors)
+    if "<SUNUCU>" not in url:
+        ask_subjects(df, llm, cache)
+    df = ews_olay.apply_results(df, cache, errors, getattr(ayarlar, "ELLE_ELENEN_HABERLER", ()))
 
     # 2. Olay defteri
     ledgers, defter_errors = ews_defter.build_ledgers(df, llm, cache, LLM_WORKERS)

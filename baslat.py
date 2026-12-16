@@ -94,7 +94,7 @@ def run_step(choice: str) -> None:
         scraper.run_ingestion_pipeline()
 
         if getattr(ayarlar, "ENABLE_RESMI_ILANLAR", False):
-            print("\n>>> [ADIM 2/3] Resmi İlanlar (İlan.gov.tr & Resmî Gazete) Taranıyor (4_resmi_ilanlar.py)...")
+            print("\n>>> [ADIM 2/3] Resmi İlanlar (İlan.gov.tr) Taranıyor (4_resmi_ilanlar.py)...")
             resmi = importlib.import_module("4_resmi_ilanlar")
             resmi.run_official_gazette_pipeline()
         else:
@@ -137,10 +137,20 @@ def run_step(choice: str) -> None:
         portfolio_df.to_parquet(dwh.STRUCTURED_PARQUET_PATH, index=False, engine="pyarrow")
         dwh.create_portfolio_config(portfolio_df, partners_df)
 
+    elif choice in ("6", "incele"):
+        importlib.import_module("6_sirket_inceleme").main()
+
+    elif choice in ("7", "panel"):
+        importlib.import_module("7_panel").main()
+
     elif choice in ("5", "backtest"):
-        print("\n>>> Backtest (Lead Time & Performans Analizi) çalıştırılıyor (5_backtest.py)...")
+        print("\n>>> Finansal skor backtest'i çalıştırılıyor (5_backtest.py)...")
         bt = importlib.import_module("5_backtest")
         bt.run_backtest()
+
+    elif choice in ("8", "haber_backtest"):
+        print("\n>>> Haber backtest'i: canlı zincir (eşleştirme + LLM + olay defteri) 31.12.2025 tarihiyle, backtest tablosundaki bütün şirketler için (8_haber_backtest.py; yarıda kesilirse kaldığı yerden devam eder)...")
+        importlib.import_module("8_haber_backtest").run()
 
     else:
         print("Çıkış yapıldı.")
@@ -160,7 +170,10 @@ def main() -> None:
     print("  [2] Yalnızca LLM Doğrulama, Excel ve Dashboard Üret (Mevcut haberlerle)")
     print("  [3] Yalnızca Haber ve Resmi İlan Havuzunu Güncelle (LLM'e sormadan)")
     print("  [4] Oracle DWH'tan Portföy ve Finansalları Güncelle (2_sql_to_parquet.py)")
-    print("  [5] Geriye Dönük Test (Backtest & Kurşun Süresi Raporu) Çalıştır")
+    print("  [5] Finansal Skor Backtest'i ve Ağırlık Önerisi (5_backtest.py)")
+    print("  [6] Detaylı Analiz (tek şirket: EWS + ilan.gov.tr + KAP + Google News; kaynaklı not)")
+    print("  [7] Paneli Aç (dashboard + 'Detaylı analiz' tıklaması; kapatmak için Ctrl+C)")
+    print("  [8] Haber Backtest'i (LLM'li, 31.12.2025 itibarıyla bütün backtest şirketleri; 8_haber_backtest.py)")
     print("  [0] Çıkış")
 
     secim = input("\nSeçiminiz [Varsayılan=1]: ").strip() or "1"

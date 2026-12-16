@@ -17,7 +17,7 @@ import pandas as pd
 
 from ews.financial import (FIN_STAGE2_ESIK, FIN_STAGE3_ESIK, FINANCIAL_API_VERSION, build_financial_scores,
                            describe_points, financial_stage)
-from ews.olay import ILGILI, STAGE2_ESIK, STAGE3_ESIK, SEVIYE_NO, STAGE_LABEL, STAGE_NO, fold, tip_seviyesi
+from ews.olay import ILGILI, STAGE2_ESIK, STAGE3_ESIK, SEVIYE_NO, STAGE_LABEL, STAGE_NO, fold, ozne_disi, tip_seviyesi
 
 logger = logging.getLogger("ews_llm")
 
@@ -32,16 +32,19 @@ except ImportError:
     STRUCTURED_PARQUET_PATH = Path(__file__).resolve().parent.parent / "structured_data.parquet"
 REQUIRED_FINANCIAL_API = 5   # beklenen ews/financial.py sürümü (üç katmanlı model)
 KAPSAM_UYARI_ESIK = 0.5      # finansal veri kapsamı bunun altındaysa skor bir alt sınırdır; Not'ta işaretlenir
+BILANCO_ESKI_AY = 15         # son finansal tablo bundan eskiyse Not'ta yazılır (skoru etkilemez; tasarım §8: yalnızca gösterilir)
 if FINANCIAL_API_VERSION < REQUIRED_FINANCIAL_API:
     raise ImportError(f"ews/financial.py eski sürüm (API {FINANCIAL_API_VERSION}, beklenen en az {REQUIRED_FINANCIAL_API}).")
 
 
 def load_financials(path: Path = STRUCTURED_PARQUET_PATH) -> pd.DataFrame:
-    """structured_data.parquet'ten ews.financial ile finansal skor tablosu (borçlu başına bir satır); dosya yoksa boş."""
+    """structured_data.parquet'ten ews.financial ile finansal skor tablosu (borçlu başına bir satır); dosya yoksa boş.
+    structured_data aylık güncellendiği için YNT sektörü her gün <SEMA>.<SEKTOR_TABLOSU>'dan tazelenir (ews.sektor.ynt_gunluk)."""
     if not Path(path).exists():
         logger.warning("Finansal veri yok (%s); Birlesik sayfası yalnızca haber sinyaliyle üretilir.", path)
         return pd.DataFrame()
-    return build_financial_scores(path)
+    from ews.sektor import ynt_gunluk
+    return ynt_gunluk(build_financial_scores(path))
 
 
 def _haber_olcegi(fin_skor: float) -> float:
@@ -59,6 +62,16 @@ def _haber_olcegi(fin_skor: float) -> float:
 def _get(row, col: str):
     """Satır (Series ya da dict) yoksa None, varsa kolon değeri."""
     return None if row is None else row.get(col)
+
+
+def _bilanco_notu(f: Optional[dict]) -> list:
+    """Son finansal tablo BILANCO_ESKI_AY aydan eskiyse ["bilanço N ay eski"]; skor değişmez, yalnızca görünür olur."""
+    tarih = pd.to_datetime(_get(f, "Finansal_Tarih"), errors="coerce")
+    if tarih is None or pd.isna(tarih):
+        return []
+    bugun = pd.Timestamp.today()
+    ay = (bugun.year - tarih.year) * 12 + bugun.month - tarih.month
+    return [f"bilanço {ay} ay eski"] if ay > BILANCO_ESKI_AY else []
 
 
 def _is_weak(f: Optional[dict], zayif_dscr: float) -> bool:
@@ -117,6 +130,7 @@ def build_combined_table(df: pd.DataFrame, companies: pd.DataFrame, fin: pd.Data
         birlesik_skor = max(haber_skor or 0, 0 if fin_skor is None or pd.isna(fin_skor) else _haber_olcegi(fin_skor))
         rows.append({
             "Şirket": key, "Şirket_Adi": n["Şirket_Adi"] if n is not None else f.get("Finansal_Unvan"),
+            "Sektor_YNT": _get(f, "Sektor_YNT"), "Sektor": _get(f, "Sektor"),
             "Birlesik_Seviye": STAGE_LABEL[birlesik], "Birlesik_Skor": birlesik_skor,
             "Birlesik_Kural": _rule(haber, finansal or 1, birlesik, kar_kurali),
             "Risk_Matrisi": _risk_matrisi(haber, finansal),
@@ -131,7 +145,8 @@ def build_combined_table(df: pd.DataFrame, companies: pd.DataFrame, fin: pd.Data
             "Not": "; ".join((["haberi yok"] if n is None else []) + (["finansal veri yok"] if f is None else [])
                              + ([f"finansal kapsam %{100 * f['Finansal_Veri_Kapsami']:.0f}: skor alt sınır"]
                                 if f and fin_skor is not None and pd.notna(fin_skor)
-                                and f["Finansal_Veri_Kapsami"] < KAPSAM_UYARI_ESIK else [])),
+                                and f["Finansal_Veri_Kapsami"] < KAPSAM_UYARI_ESIK else [])
+                            + _bilanco_notu(f)),
         })
     return (pd.DataFrame(rows).sort_values(["Birlesik_Skor", "Toplam_Bakiye_TRY"], ascending=False, na_position="last")
             .reset_index(drop=True))
@@ -200,7 +215,7 @@ def _theme_items(df: pd.DataFrame) -> pd.DataFrame:
     Eski sürümdeki drop_duplicates(['Şirket', 'LLM_Olay']) hatası giderildi: aynı şirketin aynı olay tipindeki
     farklı tarihli/konulu haberleri korunur; yalnızca aynı şirketin aynı özete sahip kopya haberleri tekilleştirilir."""
     level = df["LLM_Olay"].map(lambda t: SEVIYE_NO.get(tip_seviyesi(t), 0))
-    sub = df[df["LLM_Alaka"].isin(ILGILI) & df["Alinti_Dogrulandi"].eq(True) & (level > 0)].copy()
+    sub = df[df["LLM_Alaka"].isin(ILGILI) & df["Alinti_Dogrulandi"].eq(True) & (level > 0) & ~ozne_disi(df)].copy()
     if sub.empty:
         return sub
     sub["_lv"] = level.loc[sub.index]

@@ -1,6 +1,7 @@
 """
 1_scraper.py
-Kurumsal Kredi Riski Erken Uyarı Sistemi (EWS) - Haber ve Bildirim Ingestion Katmanı
+Kurumsal Kredi Riski Erken Uyarı Sistemi (EWS) - Haber Ingestion Katmanı
+KAP toplu taraması kaldırıldı (KAP kullanım şartları); tek şirket KAP sorgusu ews/kap_kaynak.py'de.
 """
 
 from __future__ import annotations
@@ -9,7 +10,6 @@ import os
 import pathlib
 import io
 import re
-import json
 import time
 import gzip
 import email.utils
@@ -37,10 +37,37 @@ import ayarlar
 
 NETWORK_MODE = ayarlar.NETWORK_MODE
 PROXY_HOST = ayarlar.PROXY_HOST
-LOOKBACK_DAYS = ayarlar.LOOKBACK_DAYS
-ENABLE_KAP_CRAWLING = ayarlar.ENABLE_KAP_CRAWLING
+LOOKBACK_DAYS = ayarlar.geriye_donuk_gun()   # çalışırken sorulur (boş = son haber tarihinden)
 MAX_WORKERS = ayarlar.SCRAPER_MAX_WORKERS
 TIME_LIMIT = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
+
+
+def _bitis_tarihi():
+    """Geriye dönük doldurmada (60 günden eski başlangıç) bitiş tarihi sorulur; boş = bugün. Yalnızca o tarihe kadar
+    yayımlanan haberler indirilir (ör. backtest için 01.07.2025 - 31.12.2025): iş yükü ve süre ciddi azalır."""
+    if LOOKBACK_DAYS <= 60:
+        return None
+    for _ in range(3):
+        try:
+            cevap = input("Bitiş tarihi? (GG.AA.YYYY; boş = bugün): ").strip()
+        except EOFError:
+            return None
+        if not cevap:
+            return None
+        try:
+            return datetime.strptime(cevap, "%d.%m.%Y").replace(tzinfo=timezone.utc) + timedelta(days=1)
+        except ValueError:
+            print("  Tarih okunamadı; örnek: 31.12.2025")
+    return None
+
+
+TIME_UPPER = _bitis_tarihi()   # None = üst sınır yok; aksi halde bu andan ÖNCE yayımlananlar alınır
+KAYIT_ARALIGI = 1000           # uzun taramada bu kadar yeni haberde bir ara kayıt (yarıda kesilirse çekilen kaybolmasın)
+
+
+def _tarih_disi(d) -> bool:
+    """Haber tarihi tarama aralığının dışında mı (alt sınır TIME_LIMIT, üst sınır TIME_UPPER)."""
+    return bool(d) and (d < TIME_LIMIT or (TIME_UPPER is not None and d >= TIME_UPPER))
 
 PARQUET_DIR = str(ayarlar.NEWS_PARQUET_PATH.parent)
 os.makedirs(PARQUET_DIR, exist_ok=True)
@@ -108,7 +135,7 @@ def get_session() -> HybridSession:
     return sess
 
 # =============================================================================
-# 3. YARDIMCI VERİ VE KAP DECODER METOTLARI
+# 3. YARDIMCI METOTLAR
 # =============================================================================
 
 def parse_date(date_str: str) -> datetime:
@@ -173,126 +200,9 @@ def remove_financial_disclaimers(text: str) -> str:
         cleaned_text = re.sub(pattern, '', cleaned_text, flags=re.IGNORECASE | re.DOTALL)
     return cleaned_text
 
-# KAP Next.js Payload Decoder
-NEXT_F_PUSH_RE = re.compile(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)')
-FLIGHT_ENTRY_RE = re.compile(rb'([0-9a-f]*):', re.I)
-FLIGHT_TEXT_MARKER_RE = re.compile(rb'T([0-9a-f]+),', re.I)
-FLIGHT_REF_RE = re.compile(r'^\$([0-9a-f]+)$')
-
-def _parse_flight_chunk(buf: str, by_id: dict):
-    buf_bytes = buf.encode("utf-8")
-    pos, n = 0, len(buf_bytes)
-    while pos < n:
-        m = FLIGHT_ENTRY_RE.match(buf_bytes, pos)
-        if not m: break
-        node_id = m.group(1).decode("ascii")
-        pos = m.end()
-        text_m = FLIGHT_TEXT_MARKER_RE.match(buf_bytes, pos) if node_id else None
-        if text_m:
-            length = int(text_m.group(1), 16)
-            start = text_m.end()
-            by_id[node_id] = buf_bytes[start:start + length].decode("utf-8", errors="replace")
-            pos = start + length
-            if pos < n and buf_bytes[pos:pos + 1] == b"\n": pos += 1
-            continue
-        nl = buf_bytes.find(b"\n", pos)
-        rest = (buf_bytes[pos:nl] if nl != -1 else buf_bytes[pos:]).decode("utf-8", errors="replace")
-        if node_id:
-            try: by_id[node_id] = json.loads(rest) if rest.startswith(("{", "[", '"')) else rest
-            except: by_id[node_id] = rest
-        pos = nl + 1 if nl != -1 else n
-
-def kapweb_next_data(html: str) -> dict:
-    if not html: return None
-    pieces = [json.loads(m.group(1)) for m in NEXT_F_PUSH_RE.finditer(html) if True]
-    by_id = {}
-    _parse_flight_chunk("".join(pieces), by_id)
-    return by_id or None
-
-def kapweb_find_disclosure_body_ref(node, depth: int = 0) -> str:
-    if depth > 8: return None 
-    if isinstance(node, dict):
-        body = node.get("disclosureBody")
-        if isinstance(body, list) and body and isinstance(body[0], str): return body[0]
-        for value in node.values():
-            found = kapweb_find_disclosure_body_ref(value, depth + 1)
-            if found: return found
-    elif isinstance(node, list):
-        for item in node:
-            found = kapweb_find_disclosure_body_ref(item, depth + 1)
-            if found: return found
-    return None
-
-def kapweb_resolve_body(by_id: dict) -> str:
-    ref = kapweb_find_disclosure_body_ref(by_id)
-    if not ref: return ""
-    m = FLIGHT_REF_RE.match(ref)
-    if not m: return ""
-    raw = by_id.get(m.group(1))
-    if not isinstance(raw, str) or not raw: return ""
-    return BeautifulSoup(raw, "html.parser").get_text("\n", strip=True)
-
 # =============================================================================
 # 4. TOPLAMA VE ANALİZ METOTLARI
 # =============================================================================
-
-def fetch_kap_disclosures(existing_urls: set) -> list:
-    print(f"[BİLGİ] KAP Resmi Bildirimleri Sorgulanıyor (Son {LOOKBACK_DAYS} Gün)...")
-    kap_results = []
-    seen_indexes = set()
-    today = datetime.now(timezone.utc)
-    start_date = today - timedelta(days=LOOKBACK_DAYS)
-    
-    session = get_session()
-    try:
-        session.get("https://www.kap.org.tr/tr/", timeout=15)
-        current_date = start_date
-        while current_date <= today:
-            date_str = current_date.strftime("%d.%m.%Y")
-            print(f"    -> KAP Tarih: {date_str}...", end=" ", flush=True)
-            payload = {"fromDate": date_str, "toDate": date_str, "memberTypes": ["IGS", "DDK"]}
-            try:
-                res = session.post("https://www.kap.org.tr/tr/api/disclosure/list/main", json=payload, timeout=15)
-                if res.status_code == 200:
-                    data = res.json()
-                    print(f"Kayıt: {len(data)}")
-                    for item in data:
-                        basic = item.get("disclosureBasic", item)
-                        disc_index = basic.get("disclosureIndex")
-                        if not disc_index or disc_index in seen_indexes: continue
-                        seen_indexes.add(disc_index)
-                        
-                        kap_url = f"https://www.kap.org.tr/tr/Bildirim/{disc_index}"
-                        if kap_url in existing_urls: continue
-                        
-                        subject = basic.get("subject", "KAP Bildirimi")
-                        summary = basic.get("summary", "")
-                        pub_date_str = basic.get("publishDate", "")
-                        pub_date_dt = parse_date(pub_date_str) or today
-                        
-                        tam_metin = (summary if summary else f"Resmi Bildirim: {subject}").strip()
-                        try:
-                            detail_res = session.get(kap_url, timeout=15)
-                            if detail_res.status_code == 200:
-                                flight_data = kapweb_next_data(detail_res.text)
-                                if flight_data:
-                                    resolved = kapweb_resolve_body(flight_data)
-                                    if resolved and len(resolved) > 50: tam_metin = resolved
-                        except: pass
-                        
-                        kap_results.append({
-                            "Tarih": pub_date_dt.strftime("%Y-%m-%d"),
-                            "Kaynak": "KAP",
-                            "Başlık": subject,
-                            "URL": kap_url,
-                            "Metin": tam_metin
-                        })
-            except: print("Bağlantı Hatası")
-            current_date += timedelta(days=1)
-            time.sleep(1)
-    except Exception as e:
-        print(f"[HATA] KAP Modülü Hatası: {e}")
-    return kap_results
 
 def parse_sitemap(url: str, existing_urls: set) -> dict:
     urls_dict = {}
@@ -330,7 +240,7 @@ def parse_sitemap(url: str, existing_urls: set) -> dict:
         
         lastmod_m = re.search(r'<[a-z0-9:]*lastmod[^>]*>(.*?)</', u, re.DOTALL | re.IGNORECASE)
         pub_date = parse_date(lastmod_m.group(1).replace('<![CDATA[', '').replace(']]>', '').strip() if lastmod_m else None)
-        if pub_date and pub_date < TIME_LIMIT: continue
+        if _tarih_disi(pub_date): continue
         urls_dict[loc] = pub_date
     return urls_dict
 
@@ -347,14 +257,15 @@ def parse_rss(url: str, existing_urls: set) -> dict:
             link = link_m.group(1).replace('<![CDATA[', '').replace(']]>', '').strip()
             if link in existing_urls: continue
             pub_date = parse_date(pub_date_m.group(1).replace('<![CDATA[', '').replace(']]>', '').strip() if pub_date_m else None)
-            if pub_date and pub_date < TIME_LIMIT: continue
+            if _tarih_disi(pub_date): continue
             urls_dict[link] = pub_date
     return urls_dict
 
 def generate_hidden_sitemaps(base_url: str) -> list:
     generated, today = [], datetime.now(timezone.utc)
     current = (today - timedelta(days=LOOKBACK_DAYS)).replace(day=1)
-    while current <= today:
+    son = min(today, TIME_UPPER) if TIME_UPPER else today
+    while current <= son:
         y, m = current.year, current.month
         generated.extend([f"{base_url}/sitemap-{y}-{m:02d}.xml", f"{base_url}/sitemap_news_{y}-{m:02d}.xml"])
         for p in range(1, 10):
@@ -380,7 +291,7 @@ def analyze_article(url: str, sitemap_date: datetime) -> dict:
             if html_date: break
             
     final_date = html_date if html_date else sitemap_date
-    if not final_date or final_date < TIME_LIMIT: return None
+    if not final_date or _tarih_disi(final_date): return None
         
     title = soup.find('h1').get_text(strip=True) if soup.find('h1') else "No Title"
     for el in soup(["nav", "footer", "aside", "header", "script", "style", "meta", "noscript", "form"]): el.decompose()
@@ -403,8 +314,21 @@ def analyze_article(url: str, sitemap_date: datetime) -> dict:
 # 5. ORKESTRASYON VE ARTIMLI PARQUET UPSERT SÜRECİ
 # =============================================================================
 
+def _kaydet(existing_df: pd.DataFrame, new_news: list) -> pd.DataFrame:
+    """Mevcut havuz + yeni haberler -> tekilleştir, sırala, parquet'e yaz."""
+    df_combined = pd.concat([existing_df, pd.DataFrame(new_news)], ignore_index=True) if new_news else existing_df.copy()
+    if df_combined.empty:
+        return df_combined
+    df_combined.drop_duplicates(subset=['URL'], inplace=True)
+    df_combined.sort_values(by='Tarih', ascending=False, inplace=True)
+    df_combined.reset_index(drop=True, inplace=True)
+    df_combined.to_parquet(PARQUET_PATH, index=False)
+    return df_combined
+
+
 def run_ingestion_pipeline() -> pd.DataFrame:
-    print(f"[BİLGİ] EWS News Ingestion Süreci Başlatıldı. Zaman Ufku: Son {LOOKBACK_DAYS} Gün.")
+    ust = f" - {(TIME_UPPER - timedelta(days=1)):%d.%m.%Y}" if TIME_UPPER else ""
+    print(f"[BİLGİ] EWS News Ingestion Süreci Başlatıldı. Zaman Ufku: Son {LOOKBACK_DAYS} Gün{ust}.")
     
     existing_df = pd.DataFrame()
     existing_urls = set()
@@ -419,12 +343,7 @@ def run_ingestion_pipeline() -> pd.DataFrame:
 
     new_news = []
     
-    # 1. KAP Bildirimlerinin Artımlı Toplanması
-    if ENABLE_KAP_CRAWLING:
-        kap_items = fetch_kap_disclosures(existing_urls)
-        new_news.extend(kap_items)
-        
-    # 2. Medya Kaynaklarından Bağlantı Toplanması (Sadece yeni URL'ler)
+    # Medya Kaynaklarından Bağlantı Toplanması (Sadece yeni URL'ler)
     all_new_urls = {}
     for source_id, source_info in SOURCES.items():
         if not source_info.get("enabled", False): continue
@@ -443,33 +362,25 @@ def run_ingestion_pipeline() -> pd.DataFrame:
         print(f"\n[BİLGİ] {len(all_new_urls)} adet yeni URL asenkron olarak indiriliyor...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = {executor.submit(analyze_article, u, d): u for u, d in all_new_urls.items()}
-            for f in concurrent.futures.as_completed(futures):
+            for i, f in enumerate(concurrent.futures.as_completed(futures), 1):
+                res = None
                 try:
                     res = f.result()
                     if res: new_news.append(res)
                 except: pass
+                if i % 500 == 0:
+                    print(f"[BİLGİ] {i} / {len(futures)} URL işlendi, {len(new_news)} haber alındı.")
+                if res and len(new_news) % KAYIT_ARALIGI == 0:
+                    _kaydet(existing_df, new_news)
+                    print(f"[BİLGİ] Ara kayıt: {len(new_news)} yeni haber parquet'e yazıldı.")
 
-    # 4. Artımlı Güncelleme (Incremental Upsert)
-    if new_news:
-        df_new = pd.DataFrame(new_news)
-        if not existing_df.empty:
-            df_combined = pd.concat([existing_df, df_new], ignore_index=True)
-        else:
-            df_combined = df_new
-    else:
+    # 4. Artımlı Güncelleme (Incremental Upsert) ve parquet kaydı
+    if not new_news:
         print("\n[BİLGİ] Yeni eklenecek içerik bulunamadı. Mevcut havuz korundu.")
-        df_combined = existing_df.copy()
-
+    df_combined = _kaydet(existing_df, new_news)
     if df_combined.empty:
         print("[UYARI] İşlenecek veri havuzu boş.")
         return pd.DataFrame()
-
-    df_combined.drop_duplicates(subset=['URL'], inplace=True)
-    df_combined.sort_values(by='Tarih', ascending=False, inplace=True)
-    df_combined.reset_index(drop=True, inplace=True)
-    
-    # 5. Belirtilen Dizin Altına Parquet Olarak Kayıt
-    df_combined.to_parquet(PARQUET_PATH, index=False)
     print(f"\n[BAŞARILI] Toplam {len(df_combined)} kayıt ile '{PARQUET_PATH}' veri havuzu güncellendi.")
     
     return df_combined

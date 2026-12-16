@@ -55,13 +55,19 @@ FINANCIAL_API_VERSION = 5
 # =============================================================================
 # 1. Ayarlar (başlangıç değerleri)
 # =============================================================================
-# Alt skor puan tavanları. Toplam 100 olmalıdır; alt skor eklemek için buraya girdi eklenir
-# ve ilgili sınıflandırıcı RISK_TABLES, COMPONENT_NAMES ve calculate_financial_score'a bağlanır.
+# Alt skor puan tavanları. Açık alt skorların toplamı 100 olmalıdır (skor yine de açık tavanların toplamına göre 0-100'e
+# ölçeklenir); alt skor eklemek için buraya girdi eklenir ve ilgili sınıflandırıcı RISK_TABLES, COMPONENT_NAMES ve
+# calculate_financial_score'a bağlanır.
 FINANCIAL_MAX_POINTS: Dict[str, float] = {
     "equity": 15.0, "ebitda": 10.0, "fx": 15.0, "dscr": 20.0,   # katman 1 · seviye -> 60
     "liquidity": 15.0, "icr": 5.0,                              # katman 2 · yapısal dayanıklılık -> 20
     "equity_trend": 10.0, "ebitda_trend": 10.0,                 # katman 3 · trend -> 20
 }
+
+# Kapalı alt skorlar: hesaplanır ve durumu raporda görünür ("Özkaynak kapalı (negatif)") ama puan vermez; skorun ve veri
+# kapsamının paydasına girmez. Tavanı FINANCIAL_MAX_POINTS'te durur; açmak için buradan silmek yeter. Tavanı 0 olan alt skor
+# da kapalı sayılır. Örnek: {"equity", "equity_trend", "ebitda_trend"} (backtest 202512'de bilgi değeri IV < 0,02).
+KAPALI_ALT_SKORLAR: set = set()
 
 # Finansal seviye eşikleri (haber skorununkinden farklı: 25 / 65): 50 ve üstü Stage 2, 80 ve üstü Stage 3.
 FIN_STAGE2_ESIK = 50.0
@@ -110,7 +116,11 @@ FX_EXPORT_SHARE_HIGH = 0.80    # bunun üstünde + net pozisyon pozitif -> diren
 FX_COV_BUFFER = 1_000_000
 
 # Likidite (likit aktif / KV borç) ve ICR (FAVÖK / faiz) bant üst sınırları; sınır değeri alt banda girer.
-LIQUIDITY_BANDS = ((0.50, "kritik"), (0.80, "zayıf"), (1.00, "marjinal"), (1.50, "yeterli"))   # üstü "güçlü"
+# Likidite bantları kalem 140 (LIQUIDASSETS) / kalem 30 (KV borç) oranının gerçek dağılımına göre (backtest 202512, 7632
+# şirket: medyan ~0,08; ilk tasarımdaki 0,5 / 0,8 / 1,0 / 1,5 bantları cari oran ölçeğindeydi ve şirketlerin %86'sını
+# "kritik" yapıyordu). WL oranı: <=0,03 ~%10 · 0,03-0,08 ~%7 · 0,08-0,20 ~%6,5 · 0,20-0,35 ~%6 · >0,35 ~%3.
+# Oran cari orana (dönen varlıklar / KV borç) çevrilirse eski bantlara dönülmelidir.
+LIQUIDITY_BANDS = ((0.03, "kritik"), (0.08, "zayıf"), (0.20, "marjinal"), (0.35, "yeterli"))   # üstü "güçlü"
 ICR_BANDS = ((1.50, "çok düşük"), (2.50, "düşük"), (4.00, "yeterli"))                           # üstü "güçlü"
 ICR_MIN = 1.0                  # bunun altı "faiz ödenemiyor"
 DSCR_ICR_SAGLIKLI_DSCR = 1.20  # DSCR bunun üstünde ama ICR ICR_AYRISMA_ESIK'in altındaysa DSCR kolonu şüpheli
@@ -242,7 +252,7 @@ def _band(value: float, bands, top: str) -> str:
 
 
 def classify_liquidity(ratio: Optional[float]) -> Optional[str]:
-    """Likit aktif / KV borç bandı: kritik (<=0,50), zayıf (<=0,80), marjinal (<=1,00), yeterli (<=1,50), güçlü."""
+    """Likit aktif / KV borç bandı (LIQUIDITY_BANDS): kritik (<=0,03), zayıf (<=0,08), marjinal (<=0,20), yeterli (<=0,35), güçlü."""
     if ratio is None or ratio < 0:
         return None
     return _band(ratio, LIQUIDITY_BANDS, "güçlü")
@@ -322,6 +332,11 @@ COMPONENT_NAMES = {"equity": "Özkaynak", "ebitda": "FAVÖK", "fx": "Kur", "dscr
                    "equity_trend": "Özkaynak_Trend", "ebitda_trend": "FAVÖK_Trend"}
 
 
+def acik_alt_skorlar() -> List[str]:
+    """Puan veren alt skorlar: KAPALI_ALT_SKORLAR'da olmayan ve tavanı 0'dan büyük olanlar."""
+    return [k for k, v in FINANCIAL_MAX_POINTS.items() if v > 0 and k not in KAPALI_ALT_SKORLAR]
+
+
 def calculate_financial_score(row: Mapping[str, object]) -> Dict[str, object]:
     """Bir borçlunun finansal göstergelerinden alt skorları ve toplam finansal skoru üretir.
 
@@ -347,12 +362,13 @@ def calculate_financial_score(row: Mapping[str, object]) -> Dict[str, object]:
         "equity_trend": classify_trend(row.get("equity_trend"), trend_reason is None),
         "ebitda_trend": classify_trend(row.get("ebitda_trend"), trend_reason is None),
     }
+    acik = acik_alt_skorlar()
     points: Dict[str, Optional[float]] = {
-        key: (FINANCIAL_MAX_POINTS[key] * RISK_TABLES[key][label] if label is not None else None)
+        key: (None if label is None else FINANCIAL_MAX_POINTS[key] * RISK_TABLES[key][label] if key in acik else 0.0)
         for key, label in labels.items()
     }
-    available = [key for key, value in points.items() if value is not None]
-    total_max = sum(FINANCIAL_MAX_POINTS.values())
+    available = [key for key in acik if points[key] is not None]
+    total_max = sum(FINANCIAL_MAX_POINTS[key] for key in acik)
     available_max = sum(FINANCIAL_MAX_POINTS[key] for key in available)
 
     result: Dict[str, object] = {}
@@ -395,7 +411,9 @@ def describe_points(row: Mapping[str, object]) -> str:
     for key, name in COMPONENT_NAMES.items():
         points, status = row.get(f"{name}_Puan"), row.get(f"{name}_Durumu")
         label = name.replace("_", " ")
-        if status is None or points is None or pd.isna(points):
+        if key not in acik_alt_skorlar():
+            parts.append(f"{label} kapalı" + (f" ({status})" if isinstance(status, str) else ""))
+        elif status is None or points is None or pd.isna(points):
             reason = row.get("Trend_Kullanilamaz") if key.endswith("_trend") else None
             parts.append(f"{label} veri yok" + (f" ({reason})" if isinstance(reason, str) else ""))
         else:
@@ -495,6 +513,8 @@ def score_financial_table(df: pd.DataFrame) -> pd.DataFrame:
         rows.append({
             "Şirket": int(record[KEY_COLUMN]),
             "Finansal_Unvan": record.get("full_nm"),
+            "Sektor": record.get("sektor") if isinstance(record.get("sektor"), str) else None,
+            "Sektor_YNT": record.get("sektor_ynt") if isinstance(record.get("sektor_ynt"), str) else None,
             "Finansal_Tarih": record.get("statement_dt"),
             **scored,
             "Özkaynak_TRY": _number(record.get("equity_try")),
