@@ -26,11 +26,11 @@ ROOT_DIR = Path(__file__).resolve().parent
 # 1. AĞ VE PROXY AYARLARI (1_scraper.py & 4_resmi_ilanlar.py)
 # =============================================================================
 NETWORK_MODE = "BANK"                  # "BANK" (kurumsal proxy) veya "HOME" (doğrudan internet)
-PROXY_HOST = "<PROXY_HOST>:<PORT>"     # Örn: "proxy.banka.com.tr:8080"
+PROXY_HOST = "<PROXY_HOST>:<PORT>"
+PROXY_YEDEK: list = []                 # detaylı analizde ana proxy çalışmazsa denenecek yedekler ("host:port")
 PROXY_BYPASS_DOMAINS = ["cnbce.com"]   # BANK modunda bile proxy'siz gidilecek siteler
-LOOKBACK_DAYS = 10                     # Haber ve resmi ilan taramasında geriye dönük gün sayısı
-ENABLE_KAP_CRAWLING = False            # KAP bildirim taraması (True / False)
-ENABLE_RESMI_ILANLAR = False           # İlan.gov.tr & Resmî Gazete taraması (ayarlar_local.py'de True yapılabilir)
+LOOKBACK_DAYS = 10                     # Yalnızca haber dosyası hiç yoksa kullanılır; tarama başlangıcı çalışırken sorulur
+ENABLE_RESMI_ILANLAR = True            # İlan.gov.tr konkordato/iflas taraması (hukuk onayı 24 Kasım)
 SCRAPER_MAX_WORKERS = 8                # Eşzamanlı haber indirme iş parçacığı sayısı
 
 # =============================================================================
@@ -41,11 +41,13 @@ ORACLE_PORT = 1521
 ORACLE_SERVICE = "<SERVICE_NAME>"
 ORACLE_USER = "<ORACLE_USER>"
 ORACLE_PASSWORD = ""                   # Boş bırakın; çalıştırıldığında sorulur
-ORACLE_SCHEMA = "<SEMA>"               # temp8 ve company_partners tablolarının bulunduğu şema
+ORACLE_SCHEMA = "<SEMA>"               # portfoy_tablosu tablosunun şeması
+ORACLE_PARTNER_SCHEMA = "<SEMA>"       # ortaklik_tablosu tablosunun şeması
+PORTFOY_SAYISI = 100                   # bakiyeye göre ilk kaç müşteri izlenir (2_sql_to_parquet); artırınca LLM yükü de artar
 
-# Eğer aynı klasörde `sorgu.txt` varsa, SQL Developer'da elle çalıştırmak yerine doğrudan Python içinden
-# o sorguyu çalıştırabilir veya temp8 tablosunun kaç günlük olduğunu kontrol edebiliriz.
-SORGU_TXT_PATH = ROOT_DIR / "sorgu.txt"
+# Eğer aynı klasörde `portfoy_sorgusu.sql` varsa, SQL Developer'da elle çalıştırmak yerine doğrudan Python içinden
+# o sorguyu çalıştırabilir veya portfoy_tablosu tablosunun kaç günlük olduğunu kontrol edebiliriz.
+SORGU_TXT_PATH = ROOT_DIR / "portfoy_sorgusu.sql"
 STALE_DATA_WARN_DAYS = 30              # structured_data.parquet bu günden eskiyse kullanıcı uyarılır
 
 # =============================================================================
@@ -68,18 +70,55 @@ AGGREGATION_WINDOW_DAYS = 180          # Haber eşleştirme penceresi (son 180 g
 ALIAS_MIN_ESLESME = 3                  # Hiçbiri kabul edilmeyen alias için çıkarma önerisi alt sınırı
 ZAYIF_DSCR = 1.2                       # Altındaki DSCR "zayıf finansal" sayılır (kâr düşüşüyle birleşince Stage 2)
 
+# Panel (7_panel.py / baslat.py -> 7): dashboard'u yerel sunucudan açar; şirket panelindeki "Detaylı analiz" bağlantısı
+# bu adrese gider ve analizi başlatır. Yalnızca bu bilgisayardan erişilir. dwh_agent ile ilgisi yoktur.
+PANEL_PORT = 8765
+AJAN_URL = f"http://127.0.0.1:{PANEL_PORT}"
+
+# Detaylı analiz (6_sirket_inceleme.py / baslat.py -> 6) için DWH sorgu şablonları. Analiz SQL yazamaz; yalnızca
+# bunları çalıştırır, :cid incelenen şirketin müşteri numarasıyla bağlanır. DOĞRULANMADI: önce her birini SQL
+# Developer'da :cid yerine bir müşteri numarası yazarak deneyin, sonra başındaki # işaretlerini kaldırın.
+# Boş kalırsa notun "banka verisi" bölümü boş kalır, analiz yine çalışır.
+INCELEME_SORGULARI = {
+    # "ornek_sorgu": {
+    #     "aciklama": "sorgunun ne getirdiği",
+    #     "sql": """SELECT part_id, <KOLON> FROM <SEMA>.<TABLO> WHERE counterparty_id = :cid ORDER BY part_id""",
+    # },
+}
+
 # =============================================================================
-# 5. DOSYA YOLLARI (Tümü proje kök dizininde; ağ klasörüyse buradan değiştirilebilir)
+# 5. DOSYA YOLLARI — veri ve çıktılar data/ klasöründe, kod ana klasörde
 # =============================================================================
-NEWS_PARQUET_PATH = ROOT_DIR / "news.parquet"
-STRUCTURED_PARQUET_PATH = ROOT_DIR / "structured_data.parquet"
-PORTFOLIO_CONFIG_PATH = ROOT_DIR / "portfolio_config.py"
-CACHE_PATH = ROOT_DIR / "llm_cache.jsonl"
-KONTROL_PATH = ROOT_DIR / "kontrol_etiketleri.jsonl"
-GECMIS_PATH = ROOT_DIR / "dashboard_gecmis.jsonl"
-EXCEL_OUTPUT_PATH = ROOT_DIR / "llm_dogrulama.xlsx"
-DASHBOARD_OUTPUT_PATH = ROOT_DIR / "dashboard.html"
-KEY_FILE_PATH = ROOT_DIR / ".llm_key.txt"
+DATA_DIR = ROOT_DIR / "data"
+try:
+    DATA_DIR.mkdir(exist_ok=True)
+except OSError:
+    pass
+_ESKI_YERDE = []
+
+
+def _veri(ad: str) -> Path:
+    """data/<ad>; dosya henüz data/'ya taşınmamış ama ana klasörde duruyorsa ana klasördeki kullanılır (veri kaybı
+    olmasın diye). Taşındıktan sonra kendiliğinden data/'dakine geçer."""
+    yeni, eski = DATA_DIR / ad, ROOT_DIR / ad
+    if not yeni.exists() and eski.exists():
+        _ESKI_YERDE.append(ad)
+        return eski
+    return yeni
+
+
+NEWS_PARQUET_PATH = _veri("news.parquet")
+STRUCTURED_PARQUET_PATH = _veri("structured_data.parquet")
+PORTFOLIO_CONFIG_PATH = _veri("portfolio_config.py")
+CACHE_PATH = _veri("llm_cache.jsonl")
+KONTROL_PATH = _veri("kontrol_etiketleri.jsonl")
+GECMIS_PATH = _veri("dashboard_gecmis.jsonl")
+EXCEL_OUTPUT_PATH = _veri("llm_dogrulama.xlsx")
+DASHBOARD_OUTPUT_PATH = _veri("dashboard.html")
+KEY_FILE_PATH = ROOT_DIR / ".llm_key.txt"     # anahtar dosyası ana klasörde kalır
+if _ESKI_YERDE:
+    print(f"[BİLGİ] Şu dosyalar hâlâ ana klasörde kullanılıyor; istediğinizde {DATA_DIR} klasörüne taşıyabilirsiniz: "
+          + ", ".join(_ESKI_YERDE))
 
 
 # =============================================================================
@@ -99,7 +138,7 @@ def get_llm_api_key(interactive: bool = True) -> str:
     Hiçbiri yoksa ve interactive=True ise kullanıcıya konsoldan sorup .llm_key.txt'ye kaydeder."""
     if LLM_API_KEY and LLM_API_KEY.strip():
         return LLM_API_KEY.strip()
-    env_key = os.getenv("EWS_LLM_KEY") or os.getenv("IBTHINK_API_KEY")
+    env_key = os.getenv("EWS_LLM_KEY")
     if env_key and env_key.strip():
         return env_key.strip()
     if KEY_FILE_PATH.exists():
@@ -135,6 +174,61 @@ def get_llm_url(interactive: bool = True) -> str:
     print("=" * 70)
     entered = input("LLM Endpoint URL adresini girin: ").strip()
     return entered if entered else url
+
+
+_GERIYE_GUN = None
+
+
+def _son_haber_tarihi():
+    """news.parquet'teki en yeni haberin tarihi (yoksa None)."""
+    try:
+        import pandas as pd
+        if not NEWS_PARQUET_PATH.exists():
+            return None
+        t = pd.to_datetime(pd.read_parquet(NEWS_PARQUET_PATH, columns=["Tarih"])["Tarih"].astype(str).str[:10],
+                           errors="coerce").max()
+        return None if pd.isna(t) else t.date()
+    except Exception:
+        return None
+
+
+def geriye_donuk_gun(interactive: bool = True) -> int:
+    """Haber ve resmi ilan taramasının kaç gün geriye gideceği. Çalışma başına bir kez sorulur:
+    boş = son haber tarihinden bugüne, GG.AA.YYYY = o tarihten bugüne, sayı = son N gün."""
+    global _GERIYE_GUN
+    if _GERIYE_GUN is not None:
+        return _GERIYE_GUN
+    from datetime import date, datetime, timedelta
+    bugun = date.today()
+    son = _son_haber_tarihi()
+    varsayilan = (bugun - son).days + 1 if son else LOOKBACK_DAYS
+    gun = varsayilan
+    if interactive:
+        ipucu = f"son haber tarihi {son:%d.%m.%Y}" if son else f"haber dosyası yok, son {LOOKBACK_DAYS} gün"
+        for _ in range(3):
+            try:
+                cevap = input(f"\nHangi tarihten itibaren taransın? (GG.AA.YYYY ya da gün sayısı; boş = {ipucu}): ").strip()
+            except EOFError:
+                cevap = ""
+            if not cevap:
+                break
+            if cevap.isdigit():
+                gun = int(cevap)
+                break
+            for bicim in ("%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d", "%d.%m.%y"):
+                try:
+                    gun = (bugun - datetime.strptime(cevap, bicim).date()).days + 1
+                    break
+                except ValueError:
+                    continue
+            else:
+                print("  Tarih okunamadı; örnek: 01.11.2026")
+                continue
+            break
+    _GERIYE_GUN = max(1, int(gun))
+    baslangic = bugun - timedelta(days=_GERIYE_GUN - 1)
+    print(f"[BİLGİ] Tarama: {baslangic:%d.%m.%Y} - {bugun:%d.%m.%Y} ({_GERIYE_GUN} gün).")
+    return _GERIYE_GUN
 
 
 def get_oracle_password(interactive: bool = True) -> str:

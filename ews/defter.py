@@ -17,7 +17,7 @@ from typing import Dict, List, Tuple
 
 import pandas as pd
 
-from ews.olay import ILGILI, SEVIYE_NO, STAGE2_ESIK, STAGE3_ESIK, eslestirme, tip_seviyesi
+from ews.olay import ILGILI, SEVIYE_NO, STAGE2_ESIK, STAGE3_ESIK, eslestirme, ozne_disi, tip_seviyesi
 
 DEFTER_SURUMU = "1"          # önbellek anahtarının parçası: defter prompt'u değişince artırın
 
@@ -157,12 +157,14 @@ def build_ledgers(df: pd.DataFrame, llm, cache, workers: int, bugun=None) -> Tup
     """Defter adaylarını seçer ve şirket başına defteri kurar (şirketler paralel, şirket içi sıralı).
 
     Aday: alıntısı doğrulanmış, tipi CRITICAL ya da HIGH olan haber (yalanlandı/çözüldü olanlar dahil);
-    şirket sinyali kuralı gereği "odak" haberler ve "ikincil" haberlerdeki CRITICAL olaylar.
+    şirket sinyali kuralı gereği "odak" haberler ve "ikincil" haberlerdeki CRITICAL olaylar. Özne sorusunda şirketin
+    karşı taraf olduğu ya da olayın başkasına ait olduğu çıkan haberler aday değildir.
     (defterler, hata veren defter soruları) döndürür.
     """
     seviye = df["LLM_Olay"].map(tip_seviyesi)
     mask = (df["Alinti_Dogrulandi"].eq(True) & seviye.isin(["HIGH", "CRITICAL"])
-            & ((df["LLM_Alaka"] == "odak") | ((seviye == "CRITICAL") & df["LLM_Alaka"].isin(ILGILI))))
+            & ((df["LLM_Alaka"] == "odak") | ((seviye == "CRITICAL") & df["LLM_Alaka"].isin(ILGILI)))
+            & ~ozne_disi(df))   # şirket olayın karşı tarafıysa (alacaklı, alıcı...) ya da olay başkasınınsa girmez
     # Haberlerin yalnızca tarihi var (saati yok): aynı gün içinde açılış haberleri kapanış haberlerinden önce işlenir.
     cand = (df[mask].assign(_TipSeviye=seviye[mask], _Tarih_DT=eslestirme.to_naive_datetime(df.loc[mask, "Tarih"]),
                             _Kapanis=df.loc[mask, "LLM_Durum"].eq("yalanlandi_cozuldu"))

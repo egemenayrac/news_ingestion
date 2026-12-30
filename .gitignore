@@ -1,5 +1,6 @@
 # Müşteri ve banka verisi: asla depoya girmez
 portfolio_config.py
+data/
 *.parquet
 *.xlsx
 *.xls

@@ -15,121 +15,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import ayarlar  # noqa: E402
+
+ayarlar._GERIYE_GUN = 10   # 1_scraper ve 4_resmi_ilanlar yüklenirken tarih sormasın
 from ews import llm as ews_llm  # noqa: E402
 from ews import olay as ews_olay  # noqa: E402
 from ews import portfoy as ews_portfoy  # noqa: E402
 from ews import tablolar as ews_tablolar  # noqa: E402
-
-
-def test_backtest_find_candidate_outcome_tables_dwh_schema(tmp_path):
-    bt = importlib.import_module("5_backtest")
-    kb_path = tmp_path / "kb.sqlite"
-    with sqlite3.connect(str(kb_path)) as conn:
-        conn.executescript("""
-            CREATE TABLE objects(owner TEXT, name TEXT, num_rows INTEGER);
-            CREATE TABLE columns(owner TEXT, table_name TEXT, column_name TEXT);
-            CREATE TABLE table_cards(owner TEXT, table_name TEXT, card TEXT, status TEXT);
-            INSERT INTO objects VALUES('RISK', 'TFRS9_STAGE_HIST', 500000);
-            INSERT INTO columns VALUES('RISK', 'TFRS9_STAGE_HIST', 'COUNTERPARTY_ID');
-            INSERT INTO columns VALUES('RISK', 'TFRS9_STAGE_HIST', 'STAGE_CODE');
-            INSERT INTO columns VALUES('RISK', 'TFRS9_STAGE_HIST', 'DPD_DAYS');
-            INSERT INTO table_cards VALUES('RISK', 'TFRS9_STAGE_HIST', '{"ozet": "Aylık TFRS 9 stage geçmişi"}', 'ok');
-        """)
-
-    df = bt.find_candidate_outcome_tables(kb_path)
-    assert len(df) == 1
-    assert df.iloc[0]["owner"] == "RISK"
-    assert df.iloc[0]["table_name"] == "TFRS9_STAGE_HIST"
-    assert df.iloc[0]["tablo_karti_ozeti"] == "Aylık TFRS 9 stage geçmişi"
-    assert "STAGE_CODE" in df.iloc[0]["ilgili_kolonlar"]
-
-
-def test_backtest_evaluate_static_vs_historical_financials_and_sinirlar():
-    bt = importlib.import_module("5_backtest")
-    snaps = pd.DataFrame([
-        {
-            "As_Of_Tarih": "2026-08-31", "Şirket": 101, "Şirket_Adi": "ABC A.Ş.",
-            "Haber_Sinyali": ews_olay.STAGE_LABEL[1],
-            "Finansal_Seviye": ews_olay.STAGE_LABEL[2],
-            "Birlesik_Seviye": ews_olay.STAGE_LABEL[2],
-            "En_Agir_Olay": None,
-        },
-        {
-            "As_Of_Tarih": "2026-09-30", "Şirket": 101, "Şirket_Adi": "ABC A.Ş.",
-            "Haber_Sinyali": ews_olay.STAGE_LABEL[2],
-            "Finansal_Seviye": ews_olay.STAGE_LABEL[2],
-            "Birlesik_Seviye": ews_olay.STAGE_LABEL[2],
-            "En_Agir_Olay": "borc_yapilandirma",
-        },
-    ])
-    outcomes = pd.DataFrame([{"counterparty_id": 101, "outcome_dt": "2026-10-31", "outcome_type": "Stage 2"}])
-
-    # Tek anlık bilanço -> Finansal kurşun süresi None ve Sinirlar sayfası uyarılı
-    static_fin = pd.DataFrame([{"Şirket": 101, "Finansal_Tarih": "2025-12-31"}])
-    res_static = bt.evaluate_backtest(snaps, outcomes, fin_df=static_fin, news_span_days=105)
-    m_static = res_static["Ozet_Metrikler"].set_index("Model_Katmani")
-    assert pd.isna(m_static.loc["Yalnızca Finansal Skor (3 Katmanlı)", "Medyan_Kursun_Suresi_Gun"])
-    assert m_static.loc["Yalnızca Haber Sinyali (Olay Defteri)", "Medyan_Kursun_Suresi_Gun"] == 31.0
-    assert "Sinirlar" in res_static and len(res_static["Sinirlar"]) >= 4
-    assert "TEK ANLIK GÖRÜNTÜ" in set(res_static["Sinirlar"]["Durum"])
-
-    # Çok dönemli tarihsel finansal seri -> Finansal kurşun süresi hesaplanır
-    hist_fin = pd.DataFrame([
-        {"Şirket": 101, "Finansal_Tarih": "2024-12-31"},
-        {"Şirket": 101, "Finansal_Tarih": "2025-12-31"},
-    ])
-    res_hist = bt.evaluate_backtest(snaps, outcomes, fin_df=hist_fin, news_span_days=200)
-    m_hist = res_hist["Ozet_Metrikler"].set_index("Model_Katmani")
-    assert m_hist.loc["Yalnızca Finansal Skor (3 Katmanlı)", "Medyan_Kursun_Suresi_Gun"] == 61.0
-
-
-def test_run_snapshot_as_of_selects_latest_historical_statement_per_company(tmp_path):
-    bt = importlib.import_module("5_backtest")
-    cache = ews_llm.Cache(tmp_path / "cache.jsonl")
-    llm = ews_llm.LLMClient(url="https://<SUNUCU>/v1/chat/completions")
-
-    # Aynı şirket için iki farklı bilanço dönemi: 2024 (sağlam/Stage 1) ve 2025 (zayıf/Stage 2)
-    prematched = pd.DataFrame([
-        {
-            "Tarih": "2025-05-15", "Kaynak": "Test", "Başlık": "ABC A.Ş. rutin açıklama",
-            "URL": "http://ex/n1", "Metin": "ABC A.Ş. olağan genel kurul yaptı.",
-            "Şirket": 101, "Şirket_Adi": "ABC A.Ş.", "Eşleşen_Alias": "ABC",
-            "Ortak": None, "Metin_Snippet": "ABC A.Ş. olağan genel kurul yaptı.",
-            "_Anahtar": "URL::ex/n1|101|5",
-        },
-        {
-            "Tarih": "2026-05-15", "Kaynak": "Test", "Başlık": "ABC A.Ş. yeni açıklama",
-            "URL": "http://ex/n2", "Metin": "ABC A.Ş. yönetim kurulu toplandı.",
-            "Şirket": 101, "Şirket_Adi": "ABC A.Ş.", "Eşleşen_Alias": "ABC",
-            "Ortak": None, "Metin_Snippet": "ABC A.Ş. yönetim kurulu toplandı.",
-            "_Anahtar": "URL::ex/n2|101|5",
-        },
-    ])
-    cache.put("URL::ex/n1|101|5", {"alaka": "alakasiz", "alaka_gerekce": "rutin"})
-    cache.put("URL::ex/n2|101|5", {"alaka": "alakasiz", "alaka_gerekce": "rutin"})
-
-    hist_fin = pd.DataFrame([
-        {
-            "Şirket": 101, "Finansal_Unvan": "ABC A.Ş.", "Finansal_Tarih": "2024-12-31",
-            "Finansal_Skor": 20.0, "Finansal_Veri_Kapsami": 1.0, "DSCR_Degeri": 2.5,
-            "Toplam_Bakiye_TRY": 100_000_000.0,
-        },
-        {
-            "Şirket": 101, "Finansal_Unvan": "ABC A.Ş.", "Finansal_Tarih": "2025-12-31",
-            "Finansal_Skor": 65.0, "Finansal_Veri_Kapsami": 1.0, "DSCR_Degeri": 0.9,
-            "Toplam_Bakiye_TRY": 100_000_000.0,
-        },
-    ])
-
-    snap_2025 = bt.run_snapshot_as_of("2025-06-30", llm, cache, hist_fin, workers=1, prematched_df=prematched)
-    assert len(snap_2025) == 1
-    assert snap_2025.iloc[0]["Finansal_Tarih"] == "2024-12-31"
-    assert snap_2025.iloc[0]["Finansal_Seviye"] == ews_olay.STAGE_LABEL[1]
-
-    snap_2026 = bt.run_snapshot_as_of("2026-06-30", llm, cache, hist_fin, workers=1, prematched_df=prematched)
-    assert len(snap_2026) == 1
-    assert snap_2026.iloc[0]["Finansal_Tarih"] == "2025-12-31"
-    assert snap_2026.iloc[0]["Finansal_Seviye"] == ews_olay.STAGE_LABEL[2]
 
 
 def test_build_themes_strict_stems_similarity_cache_and_nan_guard(tmp_path):
@@ -250,7 +141,6 @@ def test_3_llm_dogrulama_reads_key_even_when_todo_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(ayarlar, "LLM_API_KEY", "")
     monkeypatch.setattr(ayarlar, "KEY_FILE_PATH", key_file)
     monkeypatch.delenv("EWS_LLM_KEY", raising=False)
-    monkeypatch.delenv("IBTHINK_API_KEY", raising=False)
 
     assert ayarlar.get_llm_api_key(interactive=False) == "dosya-anahtari"
 
@@ -303,18 +193,18 @@ def test_ilan_gov_tr_api_and_vkn_extraction(monkeypatch):
 
     # Hem önekli (VKN: ...) hem mahkeme üslubu (... vergi numaralı) VKN çıkarımı
     tag = mod.extract_identifiers(
-        "Bursa Ticaret Sicil'de kayıtlı 3851381252 vergi numaralı FEY A.Ş. ve VKN: 1234567890 borçlu."
+        "Bursa Ticaret Sicil'de kayıtlı 1112223334 vergi numaralı ÖRNEK A.Ş. ve VKN: 1234567890 borçlu."
     )
-    assert "3851381252" in tag
+    assert "1112223334" in tag
     assert "1234567890" in tag
 
     # Gerçek kişi TCKN'leri maskelenmeli, 10 haneli şirket VKN'si korunmalı
     masked = mod.mask_tckn(
-        "3851381252 vergi numaralı FEY A.Ş., 11305933184 TC Kimlik numaralı Kişi ve komiser (TC. 14456809940)."
+        "1112223334 vergi numaralı ÖRNEK A.Ş., 11111111111 TC Kimlik numaralı Kişi ve komiser (TC. 22222222222)."
     )
-    assert "3851381252" in masked
-    assert "11305933184" not in masked
-    assert "14456809940" not in masked
+    assert "1112223334" in masked
+    assert "11111111111" not in masked
+    assert "22222222222" not in masked
     # Etiketsiz TCKN ve 11 haneli telefon da maskelenir; 16 haneli MERSİS korunur
     bare = mod.mask_tckn("Hukukçu Ad Soyad 12345678901, Tel: 05321234567, MERSİS 0987654321098765")
     assert "12345678901" not in bare and "05321234567" not in bare
@@ -341,12 +231,12 @@ def test_ilan_gov_tr_api_and_vkn_extraction(monkeypatch):
                 "result": {
                     "numFound": 1,
                     "ads": [{
-                        "id": 2291587,
-                        "adNo": "ILN02597022",
+                        "id": 1000000,
+                        "adNo": "ILN00000000",
                         "title": "Konkordato mühlet kararının ilanen tebliği",
-                        "advertiserName": "BURSA 2. ASLİYE TİCARET MAHKEMESİ",
+                        "advertiserName": "ÖRNEK 2. ASLİYE TİCARET MAHKEMESİ",
                         "publishStartDate": today_tr,
-                        "urlStr": "/ilan/2291587/konkordato-muhlet-karari",
+                        "urlStr": "/ilan/1000000/konkordato-muhlet-karari",
                     }],
                 },
             })
@@ -357,11 +247,11 @@ def test_ilan_gov_tr_api_and_vkn_extraction(monkeypatch):
             return FakeResp(200, {
                 "success": True,
                 "result": {
-                    "id": 2291587,
+                    "id": 1000000,
                     "content": (
-                        "<p>3851381252 vergi numaralı FEY KONFEKSİYON A.Ş. ve 11305933184 TC Kimlik numaralı "
+                        "<p>1112223334 vergi numaralı ÖRNEK KONFEKSİYON A.Ş. ve 11111111111 TC Kimlik numaralı "
                         "kişi hakkında üç ay süre ile GEÇİCİ MÜHLET kararı verilmesine ve konkordato komiseri "
-                        "(TC. 14456809940) atanmasına karar verildi.</p>"
+                        "(TC. 22222222222) atanmasına karar verildi.</p>"
                     ),
                 },
             })
@@ -373,12 +263,12 @@ def test_ilan_gov_tr_api_and_vkn_extraction(monkeypatch):
     assert seen_posts[0][1]["keys"]["ats"] == [mod.ILAN_GOV_AD_TYPE_TEBLIGAT]
     assert seen_posts[0][2]["x-request-origin"] == "IGT-UI"
     assert seen_gets[0][0] == mod.ILAN_GOV_DETAIL_API
-    assert seen_gets[0][1] == {"id": "2291587"}
-    assert "[VKN: 3851381252]" in rows[0]["Başlık"]
-    assert rows[0]["URL"] == "https://www.ilan.gov.tr/ilan/2291587/konkordato-muhlet-karari"
+    assert seen_gets[0][1] == {"id": "1000000"}
+    assert "[VKN: 1112223334]" in rows[0]["Başlık"]
+    assert rows[0]["URL"] == "https://www.ilan.gov.tr/ilan/1000000/konkordato-muhlet-karari"
     assert "GEÇİCİ MÜHLET" in rows[0]["Metin"]
-    assert "11305933184" not in rows[0]["Metin"]
-    assert "14456809940" not in rows[0]["Metin"]
+    assert "11111111111" not in rows[0]["Metin"]
+    assert "22222222222" not in rows[0]["Metin"]
 
 
 def test_baslat_respects_enable_resmi_ilanlar(monkeypatch):

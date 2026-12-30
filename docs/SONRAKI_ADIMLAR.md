@@ -76,7 +76,7 @@ Son güncelleme: 2 Kasım 2026. Liste, 26 Ekim'deki sistem incelemesinden çıkt
   - `bank_fx_deposit` ile döviz kredi kolonlarının para birimi aynı mı (tek bir müşteride elle karşılaştırılmalı). Değilse banka kapsama kuralı yanlış direnç ya da hiç direnç üretir.
   - `interestexpense_try` = 0 olan şirket sayısı. Gider negatif tutuluyorsa sorgudaki `greatest(x, 0)` hepsini 0 yapar ve ICR hiç hesaplanmaz (log uyarır).
   - Trend nominal TL karşılaştırıyor: enflasyonda çoğu şirket "büyüyen" çıkar. Trend dağılımına bakılmalı.
-  - Sorgu `ccy_code` ve `prev_ccy_code`'u temp8'e eklerse kod para birimi kontrolünü kendiliğinden yapar.
+  - Sorgu `ccy_code` ve `prev_ccy_code`'u portfoy_tablosu'e eklerse kod para birimi kontrolünü kendiliğinden yapar.
   - DSCR'ın paydası hâlâ doğrulanmadı; `DSCR_ICR_Ayrisma` sayısı ipucu verir.
   - Kapsamı %50'nin altındaki şirketlerde ne yapılacağı (tasarım §5.2) karar bekliyor; şimdilik yalnızca Not'ta işaretleniyor.
 - **Birleşik tablonun tasarımı:** max(haber, finansal) yerine iki eksen (finansal zayıflık × haber olayı).
@@ -85,7 +85,7 @@ Son güncelleme: 2 Kasım 2026. Liste, 26 Ekim'deki sistem incelemesinden çıkt
   - platformun test adresinden canlı adrese geçiş.
   - Oracle şifresinin dosyadan çıkarılması.
   - Günlük otomatik çalıştırma.
-  - Portföyün kişisel bir tablo (`<SEMA>.temp7`) yerine bir DWH view'ından gelmesi.
+  - Portföyün kişisel bir tablo (`<SEMA>.portfoy_ara_tablosu`) yerine bir DWH view'ından gelmesi.
 - **Diğer onaylar ve sorular:**
   - KAP taraması için hukuk onayı ya da resmi API.
   - DWH'ta risk grubu alanı.

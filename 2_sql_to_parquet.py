@@ -46,26 +46,27 @@ ORACLE_HOST = ayarlar.ORACLE_HOST
 ORACLE_PORT = ayarlar.ORACLE_PORT
 ORACLE_SERVICE = ayarlar.ORACLE_SERVICE
 ORACLE_SCHEMA = ayarlar.ORACLE_SCHEMA
+ORACLE_PARTNER_SCHEMA = getattr(ayarlar, "ORACLE_PARTNER_SCHEMA", ORACLE_SCHEMA)
 
 # Portföy: toplam bakiyeye (nakit + gayrinakit) göre en büyük 100 karşı taraf ve finansal göstergeleri.
-# temp8 = temp7 + trend etiketleri (yöneticinin sorgu.txt'si); son satır ews.financial'ın üç katmanlı modeli için.
+# portfoy_tablosu = portfoy_ara_tablosu + trend etiketleri (yöneticinin portfoy_sorgusu.sql'si); son satır ews.financial'ın üç katmanlı modeli için.
 # NVL, bakiyesi NULL olan müşterilerin sıralamada öne geçmesini engeller.
 PORTFOLIO_QUERY = f"""SELECT part_id, counterparty_id, full_nm, cash_bal_bank, noncash_bal_bank,
                           cash_bal_bank_try, noncash_bal_bank_try, cash_bal_bank_usd, noncash_bal_bank_usd,
                           mmzc_cash_tl, mmzc_cash_yp, mmzc_noncash_tl, mmzc_noncash_yp,
-                          bus_activity_field_code, bus_fld_code, statement_dt, equity_try, ebitda_try,
+                          sektor_kodu_2, sektor_kodu, statement_dt, equity_try, ebitda_try,
                           net_fx_pos_try, net_working_capital_try, external_sales_try, domestic_sales_try,
                           total_sales_try, yp_debt_try, total_debt_try, totalcurrentliabilities_try,
                           cash_in_banks_try, leverage_try, total_assets_try, interestexpense_try,
                           dscrebitda_try, liquid_assets_try, bank_fx_deposit,
                           prev_statement_dt, equity_trend, ebitda_trend
-                   FROM {ORACLE_SCHEMA}.temp8
+                   FROM {ORACLE_SCHEMA}.portfoy_tablosu
                    ORDER BY NVL(cash_bal_bank, 0) + NVL(noncash_bal_bank, 0) DESC NULLS LAST
-                   FETCH FIRST 100 ROWS ONLY"""
+                   FETCH FIRST {int(getattr(ayarlar, "PORTFOY_SAYISI", 100))} ROWS ONLY"""
 
 # Portföy şirketlerinin ortakları; payı ORTAK_ESIK'ten büyük olanlar haber eşleştirmesine eklenir.
 PARTNER_QUERY = f"""SELECT company_cust_id, prtnr_cust_id, prtnr_nm, prtnr_prcntg
-                   FROM {ORACLE_SCHEMA}.company_partners
+                   FROM {ORACLE_PARTNER_SCHEMA}.ortaklik_tablosu
                    WHERE company_cust_id IN ({{ids}})"""
 ORTAK_ESIK = 50.0                # yüzde; tablo pay oranını 0-1 arası tutuyorsa kod bunu fark edip çevirir
 # Bu parçalardan biri geçen ortak tüzel kişi sayılır (yoksa gerçek kişi: yalnızca tam adıyla aranır).
@@ -92,16 +93,16 @@ COMMERCE_PARTS = {"sanayi", "sanayii", "san", "ticaret", "tic", "ve", "ith", "ih
 # Bu şirketler unvanın ilk 2-3 kelimesiyle yine bulunur ("AVRUPA ÖRNEK OTOYOLU", "PETROL ÖRNEK"). Portföye sıradan bir
 # kelimeyle başlayan şirket girerse buraya eklenir (config'in sonundaki "otomatik eklenen tek kelimeler" listesine bakın).
 TEK_KELIME_YASAK = {"TÜRKİYE", "TÜRK", "AVRUPA", "PETROL", "YAPI", "ASİL", "KOÇ", "HAYAT", "SANAT", "ÇANAKKALE", "ORDU",
-                    "KAYSERİ", "TEKİRDAĞ", "STAR", "İSTANBUL", "ANKARA", "İZMİR", "AK"}
+                    "KAYSERİ", "TEKİRDAĞ", "STAR", "BANKA", "İSTANBUL", "ANKARA", "İZMİR", "AK",
+                    "YILDIZ", "LİDER", "ESKİŞEHİR", "LEVENT", "İPEK", "VIP"}
 
 # Unvandan çıkmayan, basının kullandığı adlar. Anahtar counterparty_id; şirket başına tek satır.
 #   "add": eklenecek adlar · "remove": otomatik adlardan çıkarılacaklar · "tickers": borsa kodu (yalnızca büyük harfle)
 # Yanlış eşleşmeyi LLM eler; bu yüzden "remove" ancak bir ad çok sayıda gereksiz soru getiriyorsa kullanılır
-# (3_llm_dogrulama'nın Alias_Onerisi sayfası). Bankadaki gerçek liste paylaşılmadı; aşağıdakiler örnektir.
+# (3_llm_dogrulama'nın Alias_Onerisi sayfası). Eski 153 satırlık liste: oneri/ALIAS_RULES_eski_2026-11-13.txt.
 ALIAS_RULES: Dict[int, dict] = {
-    100001: {"add": ["ÖRNEK MARKA"]},               # unvandan çıkmayan, basının kullandığı ad
-    100002: {"tickers": ["ABCD"]},                  # borsa kodu
-    100003: {"remove": ["ÖRNEK"]},                  # çok yanlış eşleşme getiren otomatik ad
+    1000001: {"add": ["ÖRNEK MARKA"]},              # ÖRNEK SANAYİ VE TİCARET A.Ş.
+    1000002: {"tickers": ["ORNK"]},                # ÖRNEK HOLDİNG A.Ş.
 }
 
 
@@ -112,27 +113,27 @@ class CredentialsNotFoundError(RuntimeError):
     """Oracle şifresi tanımlı değil; bağlantı denenmeden durulur."""
 
 
-def _check_temp8_freshness(connection, df: pd.DataFrame) -> None:
-    """temp8 tablosunun ne zaman oluşturulduğunu (LAST_DDL_TIME) ve part_id güncelliğini kontrol edip kullanıcıyı uyarır."""
+def _check_portfoy_tablosu_freshness(connection, df: pd.DataFrame) -> None:
+    """portfoy_tablosu tablosunun ne zaman oluşturulduğunu (LAST_DDL_TIME) ve part_id güncelliğini kontrol edip kullanıcıyı uyarır."""
     try:
         ddl_query = """
         SELECT created, last_ddl_time
         FROM all_objects
-        WHERE UPPER(owner) = UPPER(:owner) AND UPPER(object_name) = 'TEMP8' AND object_type = 'TABLE'
+        WHERE UPPER(owner) = UPPER(:owner) AND UPPER(object_name) = 'PORTFOY_TABLOSU' AND object_type = 'TABLE'
         """
         meta = pd.read_sql(ddl_query, con=connection, params={"owner": ORACLE_SCHEMA})
         if not meta.empty and pd.notna(meta.iloc[0].get("LAST_DDL_TIME")):
             ddl_dt = pd.to_datetime(meta.iloc[0]["LAST_DDL_TIME"])
             age_days = (datetime.now() - ddl_dt).days
-            logger.info("Oracle %s.TEMP8 tablosu son güncelleme tarihi: %s (%d gün önce).",
+            logger.info("Oracle %s.PORTFOY_TABLOSU tablosu son güncelleme tarihi: %s (%d gün önce).",
                         ORACLE_SCHEMA, ddl_dt.strftime("%Y-%m-%d %H:%M"), age_days)
             if age_days > ayarlar.STALE_DATA_WARN_DAYS:
                 logger.warning(
-                    "DİKKAT: %s.TEMP8 tablosu %d gün önce oluşturulmuş! SQL Developer'da sorgu.txt çalıştırılmamış olabilir.",
+                    "DİKKAT: %s.PORTFOY_TABLOSU tablosu %d gün önce oluşturulmuş! SQL Developer'da portfoy_sorgusu.sql çalıştırılmamış olabilir.",
                     ORACLE_SCHEMA, age_days,
                 )
     except Exception as exc:
-        logger.warning("Oracle %s.TEMP8 güncellik kontrolü yapılamadı: %s", ORACLE_SCHEMA, exc)
+        logger.warning("Oracle %s.PORTFOY_TABLOSU güncellik kontrolü yapılamadı: %s", ORACLE_SCHEMA, exc)
     cols = {c.lower(): c for c in df.columns}
     if "part_id" in cols and not df.empty:
         max_part = df[cols["part_id"]].dropna().max()
@@ -154,10 +155,30 @@ def fetch_data() -> Tuple[pd.DataFrame, pd.DataFrame]:
     dsn = oracledb.makedsn(ORACLE_HOST, ORACLE_PORT, service_name=ORACLE_SERVICE)
     with oracledb.connect(user=ORACLE_USER, password=password, dsn=dsn) as connection:
         df = pd.read_sql(PORTFOLIO_QUERY, con=connection)
-        _check_temp8_freshness(connection, df)
-        ids = ", ".join(str(int(i)) for i in pd.to_numeric(df["COUNTERPARTY_ID" if "COUNTERPARTY_ID" in df else "counterparty_id"],
-                                                            errors="coerce").dropna().unique())
-        partners = pd.read_sql(PARTNER_QUERY.format(ids=ids), con=connection) if ids else pd.DataFrame()
+        _check_portfoy_tablosu_freshness(connection, df)
+        try:  # sektör adı (<SEMA>.<LU_SEKTOR>.SEKTOR_ADI); okunamazsa portföy sektörsüz devam eder
+            from ews.sektor import sektor_ekle
+            lookup = pd.read_sql(f"SELECT * FROM {getattr(ayarlar, 'SEKTOR_TABLOSU', '<SEMA>.<LU_SEKTOR>')}", con=connection)
+            df, mesaj = sektor_ekle(df, lookup, getattr(ayarlar, "SEKTOR_ESLEME", None))
+            logger.info("Oracle: %s", mesaj)
+        except Exception as exc:
+            logger.warning("Sektör tablosu okunamadı (%s: %s); portföy sektörsüz kaydedilecek.", type(exc).__name__, exc)
+        try:  # yönetimin sektör tanımı (<SEMA>.<SEKTOR_TABLOSU>, cust_no = cust_id); okunamazsa yalnızca LU sektörü kalır
+            from ews.sektor import karsilastir, ynt_ekle, ynt_oku
+            ynt, tablo = ynt_oku(connection, df["COUNTERPARTY_ID" if "COUNTERPARTY_ID" in df else "counterparty_id"],
+                                   getattr(ayarlar, "SEKTOR_YNT_TABLOSU", None), ORACLE_SCHEMA)
+            df, mesaj = ynt_ekle(df, ynt, tablo)
+            logger.info("Oracle: %s", mesaj)
+            for satir in karsilastir(df):
+                logger.info("Oracle: %s", satir)
+        except Exception as exc:
+            logger.warning("YNT sektör tablosu okunamadı (%s: %s); yalnızca LU_SEKTOR sektörü kullanılacak.", type(exc).__name__, exc)
+        id_list = [str(int(i)) for i in pd.to_numeric(df["COUNTERPARTY_ID" if "COUNTERPARTY_ID" in df else "counterparty_id"],
+                                                      errors="coerce").dropna().unique()]
+        # Oracle IN listesi en fazla 1000 değer alır: portföy büyükse 1000'erli parçalarla sorulur.
+        parcalar = [pd.read_sql(PARTNER_QUERY.format(ids=", ".join(id_list[i:i + 1000])), con=connection)
+                    for i in range(0, len(id_list), 1000)]
+        partners = pd.concat(parcalar, ignore_index=True) if parcalar else pd.DataFrame()
     logger.info("Oracle: %s portföy satırı, %s ortaklık satırı okundu (kullanıcı %s).", len(df), len(partners), ORACLE_USER)
     return df, partners
 
