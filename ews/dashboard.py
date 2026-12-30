@@ -80,6 +80,7 @@ def _companies(combined: pd.DataFrame, companies: pd.DataFrame) -> List[dict]:
             "olaylar": _v(r["Risk_Olaylari"]), "en_agir": _v(r["En_Agir_Olay"]), "en_agir_durum": _v(r["En_Agir_Durum"]),
             "risk_turu": _v(r["En_Agir_Risk_Turu"]), "skor": _v(r["Finansal_Skor"]), "dscr": _v(r["DSCR_Degeri"]),
             "puan": _v(r["Finansal_Puan_Detay"]), "ftarih": _v(r["Finansal_Tarih"]), "not": _v(r["Not"]),
+            "matris": _v(r.get("Risk_Matrisi")), "sektor": _v(r.get("Sektor")), "ynt": _v(r.get("Sektor_YNT")),
             "eslesme": g("Eslesme"), "odak": g("Odak_Haber"),
             "red": g("Reddedilen"), "olumlu": g("Olumlu_Olay"), "acik_kritik": g("Acik_Kritik") or 0,
             "acik_yuksek": g("Acik_Yuksek") or 0,
@@ -106,7 +107,8 @@ def _other_news(df: pd.DataFrame, ledgers: Dict[object, List[Olay]]) -> Dict[str
     """Olay defterine girmeyen bütün ilgili haberler: odak ya da ikincil, olay tipi "hicbiri" değil.
 
     Defterde olanlar (odak kritik/yüksek, ikincil kritik) burada tekrar gösterilmez. Kalanlar: ikincil haberdeki yüksek
-    olaylar, orta seviyeli olaylar, olumlu ve rutin haberler, alıntısı doğrulanamayan olaylar. En ağırları ve en yenileri önce.
+    olaylar, orta seviyeli olaylar, olumlu ve rutin haberler, alıntısı doğrulanamayan olaylar, özne sorusunda şirketin
+    karşı taraf çıktığı kritik olaylar. En ağırları ve en yenileri önce.
     """
     in_ledger = {h["anahtar"] for evs in ledgers.values() for e in evs for h in e.haberler}
     mask = df["LLM_Alaka"].isin(ILGILI) & (df["LLM_Olay"] != "hicbiri") & ~df["_Anahtar"].isin(in_ledger)
@@ -119,7 +121,8 @@ def _other_news(df: pd.DataFrame, ledgers: Dict[object, List[Olay]]) -> Dict[str
         if len(items) < DIGER_MAKS:
             items.append({"tarih": _v(r["Tarih"]), "tip": r["LLM_Olay"], "baslik": _v(r["Başlık"]), "url": _v(r["URL"]),
                           "kaynak": _v(r["Kaynak"]), "ozet": _v(r["LLM_Ozet"]), "alaka": r["LLM_Alaka"],
-                          "seviye": int(r["_lv"]), "dogru": _v(r["Alinti_Dogrulandi"]), "durum": _v(r["LLM_Durum"])})
+                          "seviye": int(r["_lv"]), "dogru": _v(r["Alinti_Dogrulandi"]), "durum": _v(r["LLM_Durum"]),
+                          "ozne": _v(r.get("LLM_Ozne"))})
     return out
 
 
@@ -196,6 +199,15 @@ def _compact(snap: dict) -> dict:
 # =============================================================================
 # Yazma
 # =============================================================================
+def _ajan_url() -> str:
+    """Detaylı analiz panelinin adresi (ayarlar.AJAN_URL, 7_panel.py); tanımlı değilse boş."""
+    try:
+        import ayarlar
+        return str(getattr(ayarlar, "AJAN_URL", "") or "").strip()
+    except ImportError:
+        return ""
+
+
 def write_dashboard(df: pd.DataFrame, companies: pd.DataFrame, combined: pd.DataFrame,
                     ledgers: Dict[object, List[Olay]], themes: pd.DataFrame, aliases: pd.DataFrame,
                     errors: int, html_path: Path, history_path: Path) -> Path:
@@ -214,7 +226,7 @@ def write_dashboard(df: pd.DataFrame, companies: pd.DataFrame, combined: pd.Data
 
     dates = df["Tarih"].dropna().astype(str)
     data = {
-        "meta": {"zaman": now.strftime("%Y-%m-%d %H:%M"), "gun": day, "eslesme": len(df),
+        "meta": {"zaman": now.strftime("%Y-%m-%d %H:%M"), "gun": day, "eslesme": len(df), "ajan_url": _ajan_url(),
                  "cevap": int(answered(df).sum()), "hata": errors, "portfoy": len(comp),
                  "haberli": sum(c["h"] is not None for c in comp), "prompt": PROMPT_SURUMU,
                  "haber_ilk": dates.min()[:10] if len(dates) else None, "haber_son": dates.max()[:10] if len(dates) else None},
@@ -243,9 +255,9 @@ _TEMPLATE = r"""<!doctype html>
 <title>Erken Uyarı Paneli</title>
 <style>
 :root{--bg:#f5f6f8;--panel:#fff;--text:#1c2330;--muted:#667085;--line:#e3e6eb;--accent:#2f5bd3;--hover:#f0f3fa;
---s3:#c4302b;--s3bg:#fdecea;--s2:#a86200;--s2bg:#fff3dc;--s1:#2f7d3a;--s1bg:#e7f4e8;--shadow:0 1px 2px rgba(16,24,40,.06)}
+--s3:#c4302b;--s3bg:#fdecea;--s2:#a86200;--s2bg:#fff3dc;--s1:#2f7d3a;--s1bg:#e7f4e8;--neutral:#c3c8d1;--shadow:0 1px 2px rgba(16,24,40,.06)}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1217;--panel:#171b22;--text:#e5e7eb;--muted:#98a2b3;--line:#2a313c;--accent:#7aa2ff;
---hover:#1e2430;--s3:#ff6b63;--s3bg:#3b1d1c;--s2:#ffb44d;--s2bg:#3a2a12;--s1:#7fcf88;--s1bg:#1a2e1d;--shadow:none}}
+--hover:#1e2430;--s3:#ff6b63;--s3bg:#3b1d1c;--s2:#ffb44d;--s2bg:#3a2a12;--s1:#7fcf88;--s1bg:#1a2e1d;--neutral:#4b5363;--shadow:none}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
@@ -306,6 +318,13 @@ svg text{fill:var(--muted);font-size:11px}
 .empty{color:var(--muted);padding:18px;text-align:center}
 footer{max-width:1280px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px}
 body.noscroll{overflow:hidden}
+.sbar{display:flex;gap:2px;height:12px;min-width:2px}.sbar i{display:block;height:100%}
+.sbar i:last-child{border-radius:0 4px 4px 0}
+.g3{background:var(--s3)}.g2{background:repeating-linear-gradient(135deg,var(--s2) 0 3px,var(--s2bg) 3px 5px)}.g1{background:var(--neutral)}
+.gh{background:var(--accent)}
+.legend i.g2{background:repeating-linear-gradient(135deg,var(--s2) 0 3px,var(--s2bg) 3px 5px)}
+.cell{display:flex;align-items:center;gap:8px}.cell .track{flex:1 1 auto;min-width:40px}.cell>span{flex:0 0 auto;min-width:74px;text-align:right}
+svg .lbl{fill:var(--text);font-size:11px;paint-order:stroke;stroke:var(--panel);stroke-width:3px}
 @media (max-width:600px){.hwrap,main,footer{padding-left:16px;padding-right:16px}.k4{grid-template-columns:1fr 1fr}.kpi .n{font-size:22px}.hbar{grid-template-columns:110px 1fr 36px}}
 </style>
 </head>
@@ -317,6 +336,7 @@ body.noscroll{overflow:hidden}
     <button data-tab="ozet" class="on">Özet</button>
     <button data-tab="degisim">Ne değişti</button>
     <button data-tab="sirketler">Şirketler</button>
+    <button data-tab="sektorler">Sektörler</button>
     <button data-tab="temalar">Temalar</button>
     <button data-tab="kalite">Sistem kalitesi</button>
   </nav>
@@ -325,6 +345,7 @@ body.noscroll{overflow:hidden}
   <section class="tab" id="ozet"></section>
   <section class="tab" id="degisim" hidden></section>
   <section class="tab" id="sirketler" hidden></section>
+  <section class="tab" id="sektorler" hidden></section>
   <section class="tab" id="temalar" hidden></section>
   <section class="tab" id="kalite" hidden></section>
 </main>
@@ -354,7 +375,10 @@ var ISLEM = {yeni: "açıldı", mevcut: "haber", kapat: "KAPANDI"};
 var BY = {}; D.sirketler.forEach(function (s) { BY[s.k] = s; });
 function name(k) { return BY[k] ? BY[k].ad : k; }
 function sum(a) { return a.reduce(function (t, s) { return t + (s.bakiye || 0); }, 0); }
-function nm(ad, k) { return esc(ad) + ' <span class="small muted nowrap">' + esc(k) + "</span>"; }  // ad + cust_id
+function nm(ad, k) {  // ad + cust_id + sektör (Sektörler sekmesinde seçili tanım)
+  var sk = BY[k] && sektorAdi(BY[k]); if (sk === YOK_SEKTOR) sk = "";
+  return esc(ad) + ' <span class="small muted nowrap">' + esc(k) + "</span>" + (sk ? ' <span class="small muted">· ' + esc(sk) + "</span>" : "");
+}
 function cmpRisk(a, b) { return b.b - a.b || (b.bs || 0) - (a.bs || 0) || (b.bakiye || 0) - (a.bakiye || 0); }
 function skor(v) { return v == null ? "–" : nf1.format(v); }  // yuvarlamadan, en fazla bir ondalık
 function sc(s, v) { return chip(s) + (v != null ? ' <span class="small">' + skor(v) + "</span>" : ""); }
@@ -372,7 +396,11 @@ function show(tab) {
 }
 $("#tabs").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) show(b.dataset.tab); });
 document.addEventListener("click", function (e) {
-  var g = e.target.closest("[data-go]"); if (g) { e.preventDefault(); show(g.dataset.go); return; }
+  var g = e.target.closest("[data-go]"); if (g) {
+    e.preventDefault();
+    if (g.dataset.sektor != null) { Q.sektor = g.dataset.sektor; renderSirketler(); }
+    show(g.dataset.go); return;
+  }
   var r = e.target.closest("[data-k]"); if (r && !e.target.closest("a[href^=http]")) { e.preventDefault(); openCompany(r.dataset.k); }
 });
 
@@ -417,6 +445,18 @@ function renderOzet() {
   html += '<div class="grid k4">' + [3, 2, 1].map(function (s) {
     return '<div class="card kpi s' + s + '"><div class="l">' + ST[s][0] + " · " + ST[s][1] + '</div><div class="n">' + by[s].length + '</div><div class="x">' + tl(sum(by[s])) + ' <span class="muted">· bakiyenin ' + pct(sum(by[s]), total) + "</span></div></div>";
   }).join("") + '<div class="card kpi"><div class="l">Açık kritik olay</div><div class="n">' + acikKritik + '</div><div class="x muted">' + M.haberli + " şirketin haberi var</div></div></div>";
+
+  var FL = {3: "Bilanço kırılgan", 2: "Bilanço izlemede", 1: "Bilanço sağlam", 0: "Finansal veri yok"};
+  var HL = {1: "Haber sakin", 2: "Yüksek haber sinyali", 3: "Kritik haber şoku"};
+  var mx = {}; S.forEach(function (s) { var key = (s.f || 0) + "_" + (s.h || 1); (mx[key] = mx[key] || []).push(s); });
+  html += '<div class="card" style="margin-top:12px"><h2>Risk matrisi <span class="muted small">(finansal dayanıklılık × haber şoku; hücrede şirket sayısı ve bakiye)</span></h2><div class="tw"><table><thead><tr><th></th>' +
+    [1, 2, 3].map(function (h) { return "<th>" + HL[h] + "</th>"; }).join("") + "</tr></thead><tbody>" +
+    [3, 2, 1, 0].map(function (f) {
+      return "<tr><th>" + FL[f] + "</th>" + [1, 2, 3].map(function (h) {
+        var c = mx[f + "_" + h] || [], lv = Math.max(f, h);
+        return '<td class="nowrap">' + (c.length ? '<span class="chip s' + (lv || 1) + '">' + c.length + "</span> " + '<span class="small muted">' + tl(sum(c)) + "</span>" : '<span class="muted">–</span>') + "</td>";
+      }).join("") + "</tr>";
+    }).join("") + "</tbody></table></div></div>";
 
   var kural = {}; S.filter(function (s) { return s.b > 1; }).forEach(function (s) { kural[s.kural] = (kural[s.kural] || 0) + 1; });
   var kmax = Math.max.apply(null, [1].concat(Object.keys(kural).map(function (k) { return kural[k]; })));
@@ -537,16 +577,38 @@ function renderDegisim() {
 }
 
 // ---- Şirketler
-var Q = {q: "", st: 0, haberli: false, sort: "risk", dir: 1};
+var Q = {q: "", st: 0, haberli: false, sektor: "", sort: "risk", dir: 1};
+// İki sektör tanımı: YNT (yönetimin tanımı, <SEMA>.<SEKTOR_TABLOSU>) ve LU_SEKTOR (faaliyet alanı, SEKTOR_ADI)
+var YOK_SEKTOR = "Sektör bilgisi yok";
+var TANIM = {ynt: ["YNT", "yönetimin tanımı · <SEMA>.<SEKTOR_TABLOSU>"], lu: ["LU_SEKTOR", "faaliyet alanı · LU_SEKTOR.SEKTOR_ADI"]};
+var TVAR = {ynt: D.sirketler.some(function (s) { return s.ynt; }), lu: D.sirketler.some(function (s) { return s.sektor; })};
+var SEK = {tanim: TVAR.ynt || !TVAR.lu ? "ynt" : "lu"};
+try { var kt = localStorage.getItem("ews_sektor_tanim"); if (kt && TVAR[kt]) SEK.tanim = kt; } catch (e) {}
+function sektorAdi(s, t) { return ((t || SEK.tanim) === "ynt" ? s.ynt : s.sektor) || YOK_SEKTOR; }
+function tanimSec(t) {
+  if (t === SEK.tanim) return;
+  SEK.tanim = t; Q.sektor = "";
+  try { localStorage.setItem("ews_sektor_tanim", t); } catch (e) {}
+  renderOzet(); renderDegisim(); sektorSecenek(); draw(); renderSektorler();
+}
+function sektorSecenek() {
+  $("#sektor").innerHTML = '<option value="">Bütün sektörler (' + TANIM[SEK.tanim][0] + ")</option>" +
+    Object.keys(D.sirketler.reduce(function (t, s) { t[sektorAdi(s)] = 1; return t; }, {})).sort(function (a, b) { return a.localeCompare(b, "tr"); })
+      .map(function (x) { return '<option value="' + esc(x) + '">' + esc(x) + "</option>"; }).join("");
+}
 function renderSirketler() {
   var el = $("#sirketler");
   if (!el.dataset.ready) {
-    el.innerHTML = '<div class="controls"><input type="search" id="q" placeholder="Şirket adı ya da cust_id ara…" aria-label="Şirket ara">' +
+    el.innerHTML = '<div class="controls"><input type="search" id="q" placeholder="Şirket adı, cust_id ya da sektör ara…" aria-label="Şirket ara">' +
       '<div class="seg" id="st"><button data-st="0" class="on">Tümü</button><button data-st="3">Stage 3</button><button data-st="2">Stage 2</button><button data-st="1">Stage 1</button></div>' +
-      '<label class="ck"><input type="checkbox" id="haberli"> Yalnızca haberi olanlar</label><span class="muted small" id="say"></span></div><div class="card" id="liste"></div>';
+      '<label class="ck"><input type="checkbox" id="haberli"> Yalnızca haberi olanlar</label>' +
+      '<select id="sektor" aria-label="Sektör"></select>' +
+      '<span class="muted small" id="say"></span></div><div class="card" id="liste"></div>';
     $("#q").addEventListener("input", function (e) { Q.q = e.target.value.toLocaleLowerCase("tr"); draw(); });
     $("#st").addEventListener("click", function (e) { var b = e.target.closest("button"); if (!b) return; Q.st = +b.dataset.st; $$("#st button").forEach(function (x) { x.classList.toggle("on", x === b); }); draw(); });
     $("#haberli").addEventListener("change", function (e) { Q.haberli = e.target.checked; draw(); });
+    sektorSecenek();
+    $("#sektor").addEventListener("change", function (e) { Q.sektor = e.target.value; draw(); });
     $("#liste").addEventListener("click", function (e) { var th = e.target.closest("th[data-s]"); if (!th) return; e.stopPropagation(); Q.dir = Q.sort === th.dataset.s ? -Q.dir : 1; Q.sort = th.dataset.s; draw(); });
     el.dataset.ready = "1";
   }
@@ -557,9 +619,12 @@ function draw() {
     h: function (a, b) { return (b.h || 0) - (a.h || 0) || cmpRisk(a, b); }, f: function (a, b) { return (b.f || 0) - (a.f || 0) || cmpRisk(a, b); },
     bakiye: function (a, b) { return (b.bakiye || 0) - (a.bakiye || 0); }};
   var rows = D.sirketler.filter(function (s) {
-    return (!Q.st || s.b === Q.st) && (!Q.haberli || s.h != null) && (!Q.q || s.ad.toLocaleLowerCase("tr").indexOf(Q.q) >= 0 || s.k.indexOf(Q.q) >= 0);
+    return (!Q.st || s.b === Q.st) && (!Q.haberli || s.h != null) && (!Q.sektor || sektorAdi(s) === Q.sektor) &&
+      (!Q.q || s.ad.toLocaleLowerCase("tr").indexOf(Q.q) >= 0 || s.k.indexOf(Q.q) >= 0 ||
+        (sektorAdi(s, "ynt") + " " + sektorAdi(s, "lu")).toLocaleLowerCase("tr").indexOf(Q.q) >= 0);
   }).sort(function (a, b) { return Q.dir * SORT[Q.sort](a, b); });
   $("#say").textContent = rows.length + " / " + D.sirketler.length + " şirket";
+  if ($("#sektor").value !== Q.sektor) $("#sektor").value = Q.sektor;
   var heads = [["ad", "Şirket"], ["risk", "Birleşik"], ["h", "Haber"], ["f", "Finansal"], ["bakiye", "Bakiye", "r"], [null, "Olaylar"], [null, "Seviyenin kaynağı"]];
   $("#liste").innerHTML = rows.length ? '<div class="tw"><table><thead><tr>' + heads.map(function (h) {
     return "<th" + (h[0] ? ' class="sort ' + (h[2] || "") + '" data-s="' + h[0] + '"' : "") + ">" + h[1] + (Q.sort === h[0] ? (Q.dir > 0 ? " ▾" : " ▴") : "") + "</th>";
@@ -567,6 +632,129 @@ function draw() {
     return '<tr data-k="' + esc(s.k) + '"><td>' + nm(s.ad, s.k) + '</td><td class="nowrap">' + sc(s.b, s.bs) + '</td><td class="nowrap">' + sc(s.h, s.hs) + "</td><td>" + chip(s.f) + '</td><td class="r nowrap">' + tl(s.bakiye) +
       '</td><td class="small">' + esc(s.olaylar || "") + '</td><td class="small">' + esc(s.kural) + "</td></tr>";
   }).join("") + "</tbody></table></div>" : '<div class="empty">Filtreye uyan şirket yok.</div>';
+}
+
+// ---- Sektörler: exposure (bakiye, seviyeye göre) ve kötü haber yoğunluğu (açık kritik + yüksek olay / şirket)
+var SQ = {sort: "bakiye"};
+function sektorOzet() {
+  var G = {};
+  D.sirketler.forEach(function (s) {
+    var ad = sektorAdi(s), v = s.bakiye || 0;
+    var g = G[ad] || (G[ad] = {ad: ad, n: 0, bakiye: 0, b3: 0, b2: 0, b1: 0, olay: 0, alarm: 0, alarmBakiye: 0});
+    g.n++; g.bakiye += v; g["b" + (s.b || 1)] += v;
+    g.olay += (s.acik_kritik || 0) + (s.acik_yuksek || 0);
+    if (s.h > 1) { g.alarm++; g.alarmBakiye += v; }
+  });
+  return Object.keys(G).map(function (k) { var g = G[k]; g.yog = g.n ? g.olay / g.n : 0; return g; });
+}
+function haritaSvg(R, ortX, ortY) {
+  // x: sektör bakiyesi, y: şirket başına açık kritik+yüksek olay. Kesikli çizgiler portföy ortalamaları.
+  var W = 1100, H = 390, L = 50, Rm = 16, T = 18, B = 48;
+  var mx = Math.max.apply(null, R.map(function (g) { return g.bakiye; }).concat([1]));
+  var my = Math.max(0.5, Math.ceil(2 * Math.max.apply(null, R.map(function (g) { return g.yog; }))) / 2);  // 0,5'in katı
+  var nf2 = new Intl.NumberFormat("tr-TR", {maximumFractionDigits: 2});
+  function x(v) { return L + (W - L - Rm) * v / mx; }
+  function y(v) { return T + (H - T - B) * (1 - v / my); }
+  var h = '<line x1="' + L + '" x2="' + (W - Rm) + '" y1="' + y(0) + '" y2="' + y(0) + '" stroke="var(--muted)" stroke-opacity=".5"/>';
+  [0.5, 1].forEach(function (f) {
+    h += '<line x1="' + L + '" x2="' + (W - Rm) + '" y1="' + y(my * f) + '" y2="' + y(my * f) + '" stroke="var(--line)" stroke-opacity=".6"/>' +
+      '<text x="' + (L - 6) + '" y="' + (y(my * f) + 4) + '" text-anchor="end">' + nf2.format(my * f) + "</text>" +
+      '<text x="' + x(mx * f) + '" y="' + (H - 26) + '" text-anchor="' + (f === 1 ? "end" : "middle") + '">' + tl(mx * f) + "</text>";
+  });
+  h += '<text x="' + (L - 6) + '" y="' + (y(0) + 4) + '" text-anchor="end">0</text>' +
+    '<text x="' + (W - Rm) + '" y="' + (H - 6) + '" text-anchor="end">sektör bakiyesi (exposure) →</text>' +
+    '<text x="' + L + '" y="' + (T - 3) + '">↑ şirket başına açık kritik/yüksek olay</text>' +
+    '<line x1="' + x(ortX) + '" x2="' + x(ortX) + '" y1="' + T + '" y2="' + y(0) + '" stroke="var(--muted)" stroke-dasharray="3 4"/>' +
+    '<line x1="' + L + '" x2="' + (W - Rm) + '" y1="' + y(ortY) + '" y2="' + y(ortY) + '" stroke="var(--muted)" stroke-dasharray="3 4"/>' +
+    '<text x="' + (W - Rm - 4) + '" y="' + (T + 12) + '" text-anchor="end">yüksek exposure + yoğun kötü haber</text>';
+  var etiket = R.slice().sort(function (a, b) { return b.bakiye * (1 + b.yog) - a.bakiye * (1 + a.yog); }).slice(0, 6)
+    .map(function (g) { return g.ad; });
+  R.forEach(function (g) {
+    var cx = x(g.bakiye), cy = y(g.yog), sag = cx > W - 230;
+    h += '<g data-go="sirketler" data-sektor="' + esc(g.ad) + '" style="cursor:pointer"><circle cx="' + cx + '" cy="' + cy + '" r="12" fill="transparent"/>' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="5" fill="var(--accent)" stroke="var(--panel)" stroke-width="2"/>' +
+      "<title>" + esc(g.ad) + ": " + g.n + " şirket · " + tl(g.bakiye) + " · " + g.olay + " açık kritik/yüksek olay (" + nf1.format(g.yog) + " / şirket) · " +
+      g.alarm + " şirkette haber alarmı</title>" +
+      (etiket.indexOf(g.ad) >= 0 ? '<text class="lbl" x="' + (cx + (sag ? -9 : 9)) + '" y="' + (cy + 4) + '" text-anchor="' + (sag ? "end" : "start") + '">' +
+        esc(g.ad.length > 28 ? g.ad.slice(0, 27) + "…" : g.ad) + "</text>" : "") + "</g>";
+  });
+  return '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img" aria-label="Sektör bakiyesi ve kötü haber yoğunluğu">' + h + "</svg>";
+}
+function renderSektorler() {
+  var R = sektorOzet(), el = $("#sektorler");
+  if (!R.length) { el.innerHTML = '<div class="card empty">Şirket yok.</div>'; return; }
+  var bilinmeyen = R.filter(function (g) { return g.ad === YOK_SEKTOR; }).reduce(function (t, g) { return t + g.n; }, 0);
+  var topB = sum(D.sirketler) || 1, topN = D.sirketler.length;
+  var topO = R.reduce(function (t, g) { return t + g.olay; }, 0);
+  var ortX = topB / R.length, ortY = topO / (topN || 1);
+  var SORT = {bakiye: function (a, b) { return b.bakiye - a.bakiye; }, yog: function (a, b) { return b.yog - a.yog || b.bakiye - a.bakiye; },
+    risk: function (a, b) { return (b.b3 + b.b2) - (a.b3 + a.b2) || b.bakiye - a.bakiye; }, n: function (a, b) { return b.n - a.n || b.bakiye - a.bakiye; }};
+  R.sort(SORT[SQ.sort]);
+  var mb = Math.max.apply(null, R.map(function (g) { return g.bakiye; }).concat([1]));
+  var my = Math.max.apply(null, R.map(function (g) { return g.yog; }).concat([0.01]));
+  function bar(g) {
+    var w = 100 * g.bakiye / mb, seg = [[g.b3, "g3"], [g.b2, "g2"], [g.b1, "g1"]].filter(function (x) { return x[0] > 0; });
+    return '<div class="cell"><div class="track"><div class="sbar" style="width:' + w + '%">' + seg.map(function (x) {
+      return '<i class="' + x[1] + '" style="flex:' + (100 * x[0] / (g.bakiye || 1)).toFixed(2) + ' 1 0"></i>'; }).join("") + "</div></div><span class=\"nowrap\">" + tl(g.bakiye) + "</span></div>";
+  }
+  function yogBar(g) {
+    return '<div class="cell"><div class="track"><div class="sbar" style="width:' + (g.olay ? Math.max(2, 100 * g.yog / my) : 0) + '%">' + (g.olay ? '<i class="gh" style="flex:1"></i>' : "") +
+      '</div></div><span class="nowrap">' + (g.olay ? nf1.format(g.yog) + " (" + g.olay + ")" : '<span class="muted">0</span>') + "</span></div>";
+  }
+  var heads = [["n", "Şirket", "r"], ["bakiye", "Exposure (bakiye)"], ["yog", "Kötü haber yoğunluğu"], ["risk", "Stage 2+ bakiye", "r"], [null, "Haber alarmı", "r"]];
+  var ikisi = TVAR.ynt && TVAR.lu;
+  el.innerHTML = '<div class="controls"><span class="muted">Sektör tanımı:</span>' + (ikisi ? '<div class="seg" id="tanim">' + ["ynt", "lu"].map(function (t) {
+      return '<button data-t="' + t + '"' + (SEK.tanim === t ? ' class="on"' : "") + ">" + TANIM[t][0] + "</button>";
+    }).join("") + "</div>" : "<b>" + TANIM[SEK.tanim][0] + "</b>") + '<span class="muted small">' + esc(TANIM[SEK.tanim][1]) +
+    (ikisi ? " · seçim Şirketler sekmesindeki sektör filtresini ve şirket adlarının yanındaki sektörü de değiştirir" : "") + "</span></div>" +
+    '<div class="grid k4">' +
+    '<div class="card kpi"><div class="l">Sektör</div><div class="n">' + R.filter(function (g) { return g.ad !== YOK_SEKTOR; }).length + '</div><div class="x muted">' +
+      (bilinmeyen ? bilinmeyen + " şirketin sektörü yok" : "bütün şirketlerin sektörü var") + "</div></div>" +
+    '<div class="card kpi"><div class="l">En büyük sektör payı</div><div class="n">' + pct(R.slice().sort(SORT.bakiye)[0].bakiye, topB) + '</div><div class="x muted">' + esc(R.slice().sort(SORT.bakiye)[0].ad) + "</div></div>" +
+    '<div class="card kpi"><div class="l">Portföy kötü haber yoğunluğu</div><div class="n">' + nf1.format(ortY) + '</div><div class="x muted">şirket başına açık kritik/yüksek olay</div></div>' +
+    '<div class="card kpi"><div class="l">Haber alarmlı bakiye</div><div class="n">' + pct(R.reduce(function (t, g) { return t + g.alarmBakiye; }, 0), topB) + '</div><div class="x muted">haber sinyali Stage 2+ şirketler</div></div></div>' +
+    '<div class="card" style="margin-top:12px"><h2>Sektör risk haritası <span class="muted small">(her nokta bir sektör; kesikli çizgiler portföy ortalaması; noktaya tıklayınca şirketleri listelenir)</span></h2>' +
+      haritaSvg(R, ortX, ortY) + "</div>" +
+    '<div class="card" style="margin-top:12px"><h2>Sektörler</h2><div class="legend" style="margin-bottom:8px"><span><i class="g3"></i>Stage 3 bakiye</span>' +
+      '<span><i class="g2"></i>Stage 2 bakiye</span><span><i class="g1"></i>Stage 1 bakiye</span><span><i class="gh"></i>şirket başına açık kritik/yüksek olay (parantezde toplam)</span></div>' +
+      '<div class="tw"><table><thead><tr><th>Sektör</th>' + heads.map(function (h) {
+        return "<th" + (h[0] ? ' class="sort ' + (h[2] || "") + '" data-ss="' + h[0] + '"' : ' class="' + (h[2] || "") + '"') + ">" + h[1] + (SQ.sort === h[0] ? " ▾" : "") + "</th>";
+      }).join("") + "</tr></thead><tbody>" + R.map(function (g) {
+        return '<tr data-go="sirketler" data-sektor="' + esc(g.ad) + '" style="cursor:pointer"><td>' + esc(g.ad) + '</td><td class="r">' + g.n +
+          '</td><td style="min-width:220px">' + bar(g) + '</td><td style="min-width:180px">' + yogBar(g) + '</td><td class="r nowrap">' + tl(g.b3 + g.b2) +
+          ' <span class="muted small">' + pct(g.b3 + g.b2, g.bakiye) + '</span></td><td class="r">' + g.alarm + " / " + g.n + "</td></tr>";
+      }).join("") + "</tbody></table></div>" +
+      '<p class="small muted">Exposure çubukları en büyük sektöre göre ölçeklidir; kötü haber çubukları en yoğun sektöre göre. Satıra tıklayınca o sektörün şirketleri Şirketler sekmesinde açılır.</p></div>' +
+    (ikisi ? karsilastirma() : "");
+  $$("th[data-ss]", el).forEach(function (th) { th.addEventListener("click", function (e) { e.stopPropagation(); SQ.sort = th.dataset.ss; renderSektorler(); }); });
+  if ($("#tanim")) $("#tanim").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) tanimSec(b.dataset.t); });
+}
+function karsilastirma() {
+  // Seçili tanımın her sektöründeki şirketler diğer tanımda hangi sektörlere düşüyor. Uyum: en kalabalık karşılığın payı.
+  var A = SEK.tanim, B = A === "ynt" ? "lu" : "ynt", G = {}, ortak = 0, baskinT = 0, yalnizA = 0, yalnizB = 0;
+  D.sirketler.forEach(function (s) {
+    var a = sektorAdi(s, A), b = sektorAdi(s, B);
+    if (a === YOK_SEKTOR || b === YOK_SEKTOR) { if (a !== YOK_SEKTOR) yalnizA++; else if (b !== YOK_SEKTOR) yalnizB++; return; }
+    var g = G[a] || (G[a] = {ad: a, n: 0, bakiye: 0, dag: {}});
+    g.n++; g.bakiye += s.bakiye || 0; g.dag[b] = (g.dag[b] || 0) + 1; ortak++;
+  });
+  var R = Object.keys(G).map(function (k) {
+    var g = G[k]; g.list = Object.keys(g.dag).map(function (x) { return [x, g.dag[x]]; }).sort(function (a, b) { return b[1] - a[1]; });
+    g.uyum = g.list[0][1] / g.n; baskinT += g.list[0][1]; return g;
+  }).sort(function (a, b) { return b.bakiye - a.bakiye; });
+  var bSay = Object.keys(D.sirketler.reduce(function (t, s) { var b = sektorAdi(s, B); if (b !== YOK_SEKTOR) t[b] = 1; return t; }, {})).length;
+  return '<div class="card" style="margin-top:12px"><h2>Tanımların karşılaştırması: ' + TANIM[A][0] + " → " + TANIM[B][0] + "</h2>" +
+    '<p class="small muted" style="margin-top:0">' + ortak + " şirkette iki tanım da var" + (yalnizA ? ", " + yalnizA + " şirkette yalnızca " + TANIM[A][0] : "") +
+    (yalnizB ? ", " + yalnizB + " şirkette yalnızca " + TANIM[B][0] : "") + ". " + TANIM[A][0] + " " + R.length + " sektör, " + TANIM[B][0] + " " + bSay +
+    " sektör. Uyum: sektördeki şirketlerin diğer tanımda en kalabalık sektörde toplanan payı (%100 = sektör diğer tanımda tek bir sektöre denk geliyor). " +
+    "Genel uyum <b>" + pct(baskinT, ortak) + "</b>.</p>" + (R.length ? '<div class="tw"><table><thead><tr><th>' + TANIM[A][0] + ' sektörü</th><th class="r">Şirket</th><th class="r">Bakiye</th><th>Uyum</th><th>' +
+    TANIM[B][0] + " karşılığı (şirket sayısı)</th></tr></thead><tbody>" + R.map(function (g) {
+      return '<tr data-go="sirketler" data-sektor="' + esc(g.ad) + '" style="cursor:pointer"><td>' + esc(g.ad) + '</td><td class="r">' + g.n + '</td><td class="r nowrap">' + tl(g.bakiye) +
+        '</td><td style="min-width:150px"><div class="cell"><div class="track"><div class="sbar" style="width:' + (100 * g.uyum).toFixed(1) + '%"><i class="gh" style="flex:1"></i></div></div><span>' +
+        pct(g.list[0][1], g.n) + '</span></div></td><td class="small">' + g.list.slice(0, 4).map(function (x) { return esc(x[0]) + " (" + x[1] + ")"; }).join(" · ") +
+        (g.list.length > 4 ? ' <span class="muted">+' + (g.list.length - 4) + " sektör</span>" : "") + "</td></tr>";
+    }).join("") + "</tbody></table></div>" : '<div class="empty">İki tanımın ortak şirketi yok.</div>') +
+    '<p class="small muted">Yukarıdaki düğmeyle yön değiştirilebilir (' + TANIM[B][0] + " → " + TANIM[A][0] + ").</p></div>";
 }
 
 // ---- Temalar
@@ -615,8 +803,12 @@ function openCompany(k) {
   var html = '<div class="ev-h" style="margin-top:12px">Birleşik ' + chip(s.b) + " · Haber " + chip(s.h) + " · Finansal " + chip(s.f) + '</div><div class="facts">' +
     "<div><b>Birleşik skor</b>" + skor(s.bs) + " / 100</div><div><b>Haber skoru</b>" + skor(s.hs) + "</div>" +
     "<div><b>Bakiye</b>" + tl(s.bakiye) + "</div><div><b>Seviyenin kaynağı</b>" + esc(s.kural) + "</div>" +
+    "<div><b>Sektör (YNT)</b>" + esc(s.ynt || "–") + "</div><div><b>Sektör (LU_SEKTOR)</b>" + esc(s.sektor || "–") + "</div><div><b>Risk matrisi</b>" + esc(s.matris || "–") + "</div>" +
     (s.eslesme != null ? "<div><b>Haber eşleşmesi</b>" + s.eslesme + " (odak " + s.odak + ", reddedilen " + s.red + ")</div>" : "<div><b>Haber</b>Haber penceresinde eşleşen haber yok</div>") +
-    "</div>" + (s.hesap ? '<p class="small muted">Haber skoru hesabı: ' + esc(s.hesap) + "</p>" : "");
+    "</div>" + (s.hesap ? '<p class="small muted">Haber skoru hesabı: ' + esc(s.hesap) + "</p>" : "") +
+    (D.meta.ajan_url ? '<p><a href="' + esc(D.meta.ajan_url.replace(/\/+$/, "") + "/?sirket=" + encodeURIComponent(s.k)) +
+      '" data-analiz="1" target="_blank" rel="noopener">📋 Detaylı analiz</a>' +
+      ' <span class="small muted">(EWS + ilan.gov.tr + KAP + Google News; kaynaklı not taslağı, 1-4 dk)</span></p>' : "");
   html += "<h3>Olay defteri</h3>" + (ev.length ? ev.map(function (e) {
     return '<div class="ev ' + e.durum + '"><div class="ev-h"><b>[' + esc(e.kod) + "] " + esc(tip(e.tip)) + "</b>" + chip(e.etki) +
       (e.durum === "acik" ? '<span class="badge open">açık</span>' : '<span class="badge">kapandı ' + esc(e.kapanis) + "</span>") +
@@ -631,6 +823,9 @@ function openCompany(k) {
     var notlar = [o.alaka === "ikincil" ? "ikincil haber" : "odak haber"];
     if (o.dogru === false) notlar.push("alıntı doğrulanamadı");
     if (o.durum === "yalanlandi_cozuldu") notlar.push("yalanlandı / çözüldü");
+    var oz = String(o.ozne || "").split(":")[0];
+    if (oz === "karsi_taraf") notlar.push("şirket karşı taraf (alacaklı, alıcı vb.); seviyeye girmedi");
+    if (oz === "baska") notlar.push("olay başka şirketin ya da kişinin; seviyeye girmedi");
     return '<tr><td class="nowrap small">' + esc(o.tarih) + '</td><td class="nowrap">' + (o.seviye >= 2 ? chip(o.seviye) + " " : "") + '<span class="badge">' + esc(tip(o.tip)) + "</span>" +
       '<div class="small muted">' + esc(notlar.join(" · ")) + "</div></td><td>" + link(o.url, o.baslik) + '<div class="small muted">' + esc(o.ozet) + "</div></td></tr>";
   }).join("") + "</tbody></table></div>";
@@ -641,12 +836,21 @@ function openCompany(k) {
   $("#drawer").hidden = false; $("#overlay").hidden = false; document.body.classList.add("noscroll");
   $("#drawer").scrollTop = 0; $("#dclose").focus();
 }
+// "Detaylı analiz" bağlantısı: panel (baslat.py -> 7) kapalıysa tarayıcı hatası yerine açıklama göster
+document.addEventListener("click", function (e) {
+  var a = e.target.closest("a[data-analiz]"); if (!a) return;
+  e.preventDefault();
+  var w = window.open("about:blank", "_blank");
+  fetch(D.meta.ajan_url.replace(/\/+$/, "") + "/ping", {mode: "no-cors", cache: "no-store"})
+    .then(function () { if (w) w.location = a.href; else window.location = a.href; })
+    .catch(function () { if (w) w.close(); alert("Detaylı analiz paneli kapalı.\n\nbaslat.py -> 7 ile paneli açın (konsolda '[PANEL] Açık' yazısını görün), sonra tekrar tıklayın."); });
+});
 function closeCompany() { $("#drawer").hidden = true; $("#overlay").hidden = true; document.body.classList.remove("noscroll"); }
 $("#dclose").addEventListener("click", closeCompany);
 $("#overlay").addEventListener("click", closeCompany);
 document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeCompany(); });
 
-renderOzet(); renderDegisim(); renderSirketler(); renderTemalar(); renderKalite();
+renderOzet(); renderDegisim(); renderSirketler(); renderSektorler(); renderTemalar(); renderKalite();
 try { var t = localStorage.getItem("ews_sekme"); if (t && $("#" + t)) show(t); } catch (e) {}
 })();
 </script>
